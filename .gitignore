@@ -60,3 +60,4 @@ search_settings.json
 /build/
 /dist/
 *.spec
+/packaging/demo/data/
