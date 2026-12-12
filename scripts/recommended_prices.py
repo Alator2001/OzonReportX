@@ -16,6 +16,7 @@ import re
 import sys
 import subprocess
 import json
+import threading
 from contextlib import ExitStack, closing
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -489,6 +490,56 @@ def get_product_id_mapping(offer_ids: List[str]) -> Dict[int, str]:
                 break
     session.close()
     return product_id_to_offer_id
+
+
+def get_sales_commission_rates(offer_ids: List[str]) -> Dict[str, float]:
+    """
+    Текущая комиссия за продажу по артикулу из Ozon (/v5/product/info/prices, commissions.sales_percent_*):
+    {нормализованный offer_id: доля 0..1}. Ставка уже включает надбавку бустинга, в котором товар сейчас.
+    Схемы FBO и FBS берём по большей ставке — оценка прибыли не должна быть выше реальной.
+    Ошибка Ozon — пустой ответ по этим артикулам, без исключения (тогда берётся средняя из отчёта).
+    """
+    try:
+        from scripts.report_http import ReportSession
+    except ModuleNotFoundError:
+        from report_http import ReportSession
+
+    rates: Dict[str, float] = {}
+    url = "https://api-seller.ozon.ru/v5/product/info/prices"
+    session = ReportSession(max_retries=3, max_wait=60)
+    try:
+        for i in range(0, len(offer_ids), PRICES_BATCH):
+            chunk = offer_ids[i:i + PRICES_BATCH]
+            cursor = ""
+            while True:
+                payload = {"cursor": cursor, "filter": {"offer_id": chunk, "visibility": "ALL"}, "limit": PRICES_BATCH}
+                try:
+                    response = session.post(url, headers=OZON_HEADERS, json=payload, timeout=30)
+                    response.raise_for_status()
+                    data = response.json()
+                except Exception as e:
+                    print(f"   ⚠️ Не удалось получить комиссии Ozon: {e}")
+                    break
+                items = data.get("items", [])
+                for item in items:
+                    commissions = item.get("commissions") or {}
+                    percents = []
+                    for key in ("sales_percent_fbo", "sales_percent_fbs"):
+                        try:
+                            value = float(commissions.get(key))
+                        except (TypeError, ValueError):
+                            continue
+                        if 0 < value < 100:
+                            percents.append(value)
+                    offer_id_raw = item.get("offer_id", "")
+                    if percents and offer_id_raw:
+                        rates[_normalize_offer_id(str(offer_id_raw))] = max(percents) / 100.0
+                cursor = data.get("cursor", "")
+                if not cursor or not items:
+                    break
+    finally:
+        session.close()
+    return rates
 
 
 ACTION_TYPE_ELASTIC = "ELASTIC_BOOSTING"
@@ -1070,6 +1121,33 @@ class CostStructure:
                 entry[0] += avg * count
                 entry[1] += count
         self.logistics_by_group = {g: (rub / count, int(count)) for g, (rub, count) in groups.items() if count}
+        self.commission_by_article: Dict[str, float] = {}
+
+    def use_ozon_commissions(self, offer_ids: List[str]) -> int:
+        """
+        Подтягивает текущую ставку комиссии Ozon по каждому артикулу (с надбавкой бустинга, если товар в нём).
+        Средняя по отчёту смешивает товары в бустинге и без него, поэтому минимальная цена и рентабельность
+        по ней расходились с тем, что Ozon реально удерживает. Возвращает число артикулов со ставкой.
+        """
+        self.commission_by_article = get_sales_commission_rates(list(dict.fromkeys(offer_ids))) if offer_ids else {}
+        return len(self.commission_by_article)
+
+    def commission_for(self, article: Optional[str]) -> float:
+        """Комиссия (доля от цены) для артикула: ставка Ozon, без неё — средняя из отчёта."""
+        if article:
+            rate = self.commission_by_article.get(_normalize_offer_id(str(article)))
+            if rate is not None:
+                return rate
+        return self.commission_rate
+
+    def commission_summary(self, offer_ids: List[str]) -> str:
+        known = sum(1 for a in dict.fromkeys(_normalize_offer_id(str(x)) for x in offer_ids if x) if a in self.commission_by_article)
+        total = len(set(_normalize_offer_id(str(x)) for x in offer_ids if x))
+        if not known:
+            return f"комиссия — средняя {self.commission_rate * 100:.1f}% из отчёта (Ozon не отдал ставки по артикулам)"
+        rest = total - known
+        return "комиссия — текущая ставка Ozon по артикулу" + (
+            f", у {rest} без ставки — средняя {self.commission_rate * 100:.1f}% из отчёта" if rest else "")
 
     def logistics_source(self, article: Optional[str]) -> Tuple[float, str]:
         """Логистика в рублях за штуку и откуда она взята: «артикул», «серия» или «магазин»."""
@@ -1432,6 +1510,8 @@ def run(
             if art:
                 offer_ids_list.append(art)
     
+        structure.use_ozon_commissions(offer_ids_list)
+        print(f"Комиссия: {structure.commission_summary(offer_ids_list)}.")
         prices_map, marketing_prices_map = get_product_prices_from_ozon(offer_ids_list)
         if prices_map:
             print(f"✅ Получено цен для {len(prices_map)} артикулов")
@@ -1483,7 +1563,7 @@ def run(
                 cost_val = 0.0
             art = _artikul_normalize(row.get(key_col))
             logistics = structure.logistics_for(art)
-            min_p, des_p = compute_prices(cost_val, structure.commission_rate, logistics, min_margin, desired_margin)
+            min_p, des_p = compute_prices(cost_val, structure.commission_for(art), logistics, min_margin, desired_margin)
             min_prices.append(min_p)
             desired_prices.append(des_p)
         
@@ -1502,7 +1582,7 @@ def run(
             # Рассчитываем текущую ожидаемую рентабельность
             # Используем цену с акциями, если она есть, иначе обычную цену
             price_for_margin = marketing_price if marketing_price is not None else current_price
-            margin = compute_current_margin(price_for_margin, cost_val, structure.commission_rate, logistics)
+            margin = compute_current_margin(price_for_margin, cost_val, structure.commission_for(art), logistics)
             # Преобразуем в проценты и округляем до 2 знаков
             current_margins.append(round(margin * 100, 2) if margin is not None else None)
         
@@ -1748,6 +1828,31 @@ def run(
         print("Готово.")
 
 
+# Методы заявок на скидку (discounts-task/*) у Ozon ограничены по частоте в секунду.
+# Одна общая ReportSession выстраивает запросы из всех потоков UI в очередь
+# с паузой между ними и повторяет запрос при 429 (не дольше минуты).
+_DISCOUNT_SESSION: Optional[requests.Session] = None
+_DISCOUNT_SESSION_LOCK = threading.Lock()
+
+
+def _discount_session() -> requests.Session:
+    global _DISCOUNT_SESSION
+    with _DISCOUNT_SESSION_LOCK:
+        if _DISCOUNT_SESSION is None:
+            try:
+                from scripts.report_http import ReportSession
+            except ImportError:
+                from report_http import ReportSession
+            _DISCOUNT_SESSION = ReportSession(min_interval=1.0, max_retries=3, max_wait=60)
+        return _DISCOUNT_SESSION
+
+
+def _discount_api_post(url: str, payload: Dict[str, Any], timeout: int = 30) -> requests.Response:
+    response = _discount_session().post(url, headers=OZON_HEADERS, json=payload, timeout=timeout)
+    response.raise_for_status()
+    return response
+
+
 def get_discount_requests(status: str = "ALL", limit: int = 50) -> List[Dict[str, Any]]:
     """
     Получает список заявок на скидку через API /v2/actions/discounts-task/list.
@@ -1777,8 +1882,7 @@ def get_discount_requests(status: str = "ALL", limit: int = 50) -> List[Dict[str
             payload["last_id"] = last_id
         
         try:
-            response = requests.post(url, headers=OZON_HEADERS, json=payload, timeout=30)
-            response.raise_for_status()
+            response = _discount_api_post(url, payload)
             data = response.json()
             
             tasks = data.get("tasks", [])
@@ -1841,8 +1945,7 @@ def approve_discount_requests(tasks: List[Dict[str, Any]]) -> Dict[str, Any]:
     payload = {"tasks": tasks}
     
     try:
-        response = requests.post(url, headers=OZON_HEADERS, json=payload, timeout=30)
-        response.raise_for_status()
+        response = _discount_api_post(url, payload)
         data = response.json()
         
         result = data.get("result", {})
@@ -1887,8 +1990,7 @@ def decline_discount_requests(tasks: List[Dict[str, Any]]) -> Dict[str, Any]:
     payload = {"tasks": tasks}
     
     try:
-        response = requests.post(url, headers=OZON_HEADERS, json=payload, timeout=30)
-        response.raise_for_status()
+        response = _discount_api_post(url, payload)
         data = response.json()
         
         result = data.get("result", {})

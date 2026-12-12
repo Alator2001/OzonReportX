@@ -4712,7 +4712,7 @@ def main(page: ft.Page) -> None:
                                   tooltip="Пересчитает минимальную и желательную цену продажи по марже и расходам прошлого месяца",
                                   on_click=lambda _e: launch_recommended_prices()),
                         ft.Button("Синхронизировать", icon=ft.Icons.SYNC, bgcolor=PRIMARY, color="white",
-                                  tooltip="Обновит текущие цены, рентабельность, прибыль и бустинг из Ozon. Запускается сама при входе в раздел",
+                                  tooltip="Пересчитает минимальную и желательную цену по сохранённой марже и текущей комиссии Ozon, затем обновит текущие цены, рентабельность, прибыль и бустинг. Запускается сама при входе в раздел",
                                   on_click=lambda _e: job(PRICING_SYNC_TITLE, [str(PYTHON), str(SCRIPTS / "ui_actions.py"), "refresh-pricing"])),
                         pricing_more,
                     ],

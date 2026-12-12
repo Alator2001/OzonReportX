@@ -1,6 +1,7 @@
 """Offline checks for the WB stock planner (own warehouse + WB warehouses)."""
 import sys
 import unittest
+from unittest import mock
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -129,6 +130,89 @@ class PlanTests(unittest.TestCase):
             {"sellerOperName": "Продажа", "quantity": 2, "orderDt": "", "saleDt": "2025-11-05T10:00:00Z", "vendorCode": "1102.0"},
         ]
         self.assertEqual(wb._sales_from_details(details), [["2025-11-02", "1101", 1], ["2025-11-05", "1102", 2]])
+
+
+
+
+
+class _FakeResponse:
+    def __init__(self, status, body=None):
+        self.status_code = status
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class RequestRetryTest(unittest.TestCase):
+    """Таймауты и 5xx WB повторяем, ошибки доступа — нет."""
+
+    def setUp(self):
+        patcher = mock.patch.object(wb.time, "sleep", lambda _: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_retries_timeouts_and_5xx(self):
+        outcomes = [wb.requests.ReadTimeout("read timed out"), _FakeResponse(503), _FakeResponse(200, {"ok": 1})]
+        with mock.patch.object(wb.requests, "request", side_effect=outcomes) as request, \
+                mock.patch("builtins.print"):
+            self.assertEqual(wb._post("https://marketplace-api.wildberries.ru/api/v3/stocks/1", "t", {}), {"ok": 1})
+        self.assertEqual(request.call_count, 3)
+
+    def test_gives_up_with_clear_error(self):
+        with mock.patch.object(wb.requests, "request", side_effect=wb.requests.ReadTimeout("x")) as request, \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(wb.WbSupplyError, "не ответил"):
+                wb._get("https://marketplace-api.wildberries.ru/api/v3/warehouses", "t")
+        self.assertEqual(request.call_count, wb.RETRY_ATTEMPTS)
+
+    def test_does_not_retry_auth_errors(self):
+        with mock.patch.object(wb.requests, "request", return_value=_FakeResponse(401)) as request:
+            with self.assertRaisesRegex(wb.WbSupplyError, "HTTP 401"):
+                wb._get("https://marketplace-api.wildberries.ru/api/v3/warehouses", "t")
+        self.assertEqual(request.call_count, 1)
+
+
+CARDS = {"A1": {"nm_ids": [11], "chrt_ids": [101, 102]}, "B2": {"nm_ids": [22], "chrt_ids": [201]}}
+
+
+class OwnStockTest(unittest.TestCase):
+    """Остатки своих складов: новый отчёт, а на токене без доступа к нему — перебор по складам."""
+
+    def setUp(self):
+        patcher = mock.patch.object(wb.time, "sleep", lambda _: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_report_sums_sizes_and_warehouses(self):
+        rows = [{"nmId": 11, "chrtId": 101, "warehouseId": 1, "quantity": 3},
+                {"nmId": 11, "chrtId": 102, "warehouseId": 2, "quantity": 2},
+                {"nmId": 22, "chrtId": 201, "warehouseId": 1, "quantity": 5},
+                {"nmId": 99, "chrtId": 999, "warehouseId": 1, "quantity": 7}]
+        with mock.patch.object(wb.requests, "request", return_value=_FakeResponse(200, {"data": {"items": rows}})) as request:
+            self.assertEqual(wb.load_own_stock("t", CARDS), {"A1": 5, "B2": 5})
+        self.assertEqual(request.call_count, 1)
+        self.assertIn("seller-warehouses", request.call_args.args[1])
+
+    def test_no_content_means_empty_stock(self):
+        with mock.patch.object(wb.requests, "request", return_value=_FakeResponse(204)):
+            self.assertEqual(wb.load_own_stock("t", CARDS), {})
+
+    def test_falls_back_to_warehouses_on_forbidden(self):
+        def fake(method, url, **kwargs):
+            if "seller-warehouses" in url:
+                return _FakeResponse(403)
+            if url.endswith("/api/v3/warehouses"):
+                return _FakeResponse(200, [{"id": 7}])
+            return _FakeResponse(200, {"stocks": [{"chrtId": 101, "amount": 4}, {"chrtId": 201, "amount": 1}]})
+
+        with mock.patch.object(wb.requests, "request", side_effect=fake), mock.patch("builtins.print"):
+            self.assertEqual(wb.load_own_stock("t", CARDS), {"A1": 4, "B2": 1})
+
+    def test_other_errors_are_not_masked(self):
+        with mock.patch.object(wb.requests, "request", return_value=_FakeResponse(400)):
+            with self.assertRaisesRegex(wb.WbSupplyError, "HTTP 400"):
+                wb.load_own_stock("t", CARDS)
 
 
 if __name__ == "__main__":

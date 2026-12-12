@@ -10,9 +10,10 @@ if str(script_dir) not in sys.path:
 from app_paths import DATA_ROOT  # noqa: E402
 repo_root = DATA_ROOT
 
-from recommended_prices import run as recommended_prices_run, save_margin_settings
+from recommended_prices import run as recommended_prices_run, save_margin_settings, load_margin_settings
 from update_prices import run as update_prices_run
 from price_management import (
+    action_calculate_optimal_prices,
     action_get_current_prices_and_actions,
     action_process_discount_requests,
 )
@@ -47,6 +48,18 @@ def cmd_recommended_prices(args: argparse.Namespace) -> int:
 
 def cmd_refresh_pricing(_args: argparse.Namespace) -> int:
     set_prompt_force(True)
+    # Минимальная и желательная цена зависят от текущей комиссии Ozon и расходов прошлого месяца — пересчитываем их
+    # перед синхронизацией, иначе цвет цены сравнивается с устаревшим порогом, а рентабельность — уже со свежим.
+    # Без сохранённой маржи не пересчитываем: спрашивать её в фоновой задаче некому.
+    min_margin, desired_margin = load_margin_settings(repo_root)
+    if min_margin is not None and desired_margin is not None:
+        try:
+            if not action_calculate_optimal_prices(repo_root):
+                print("⚠️ Минимальные и желательные цены не пересчитаны — остаются прежние.")
+        except Exception as exc:
+            print(f"⚠️ Минимальные и желательные цены не пересчитаны — остаются прежние: {exc}")
+    else:
+        print("ℹ️ Маржа не задана — минимальные и желательные цены не пересчитаны. Задайте её и нажмите «Рассчитать цены».")
     ok = action_get_current_prices_and_actions(repo_root)
     try:
         # Своя история для раздела «Анализ»: Ozon не отдаёт прошлые цены, остатки и индексы.

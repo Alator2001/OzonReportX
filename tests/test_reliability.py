@@ -47,6 +47,49 @@ class ReliabilityTests(unittest.TestCase):
         responses[0].close.assert_called_once()
         session.close()
 
+    def test_discount_decline_retries_429_instead_of_failing(self):
+        self.enterContext(patch.multiple(recommended, OZON_CLIENT_ID="offline-test", OZON_API_KEY="offline-test"))
+        recommended._DISCOUNT_SESSION = None
+        responses = [self.response(429, {"code": 8, "message": "You have reached request rate limit per second"}),
+                     self.response(200, {"result": {"success_count": 1, "fail_count": 0, "fail_details": []}})]
+        with patch.object(requests.Session, "request", side_effect=responses) as request, \
+                patch("report_http.time.sleep"):
+            result = recommended.decline_discount_requests([{"id": "1", "seller_comment": "нет"}])
+        recommended._DISCOUNT_SESSION = None
+        self.assertEqual(result["success_count"], 1)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[0], request.call_args_list[1])
+
+    def test_parallel_discount_clicks_share_one_paced_queue(self):
+        self.enterContext(patch.multiple(recommended, OZON_CLIENT_ID="offline-test", OZON_API_KEY="offline-test"))
+        import threading
+        recommended._DISCOUNT_SESSION = None
+        state = {"active": 0, "peak": 0}
+        guard = threading.Lock()
+        sleeps = []
+
+        def fake_request(*_args, **_kwargs):
+            with guard:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            threading.Event().wait(0.01)
+            with guard:
+                state["active"] -= 1
+            return self.response(200, {"result": {"success_count": 1, "fail_count": 0}})
+
+        with patch.object(requests.Session, "request", side_effect=fake_request) as request, \
+                patch("report_http.time.sleep", side_effect=sleeps.append):
+            threads = [threading.Thread(target=recommended.decline_discount_requests, args=([{"id": str(i)}],))
+                       for i in range(6)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        recommended._DISCOUNT_SESSION = None
+        self.assertEqual(request.call_count, 6)
+        self.assertEqual(state["peak"], 1)
+        self.assertGreaterEqual(len(sleeps), 5)
+
     def test_repeated_429_stops_without_a_partial_success(self):
         session = ReportSession(max_retries=2)
         with patch.object(requests.Session, "request", return_value=self.response(429)) as request, \

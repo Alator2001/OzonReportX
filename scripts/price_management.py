@@ -181,6 +181,9 @@ def action_calculate_optimal_prices(repo_root: Path) -> bool:
     print(f"Расходы Ozon из отчёта: {structure.summary()}.")
     df, key_col, cost_col = load_costs_df(costs_path)
     log_verbose(f"Загружено записей: {len(df)}")
+    articles = [a for a in (_artikul_normalize(v) for v in df[key_col]) if a]
+    structure.use_ozon_commissions(articles)
+    print(f"Комиссия: {structure.commission_summary(articles)}.")
     
     # Рассчитываем цены
     min_prices = []
@@ -203,8 +206,9 @@ def action_calculate_optimal_prices(repo_root: Path) -> bool:
     for _, row in df.iterrows():
         raw = row.get(cost_col, 0)
         cost_val = _parse_cost(raw)
-        logistics = structure.logistics_for(_artikul_normalize(row.get(key_col)))
-        min_p, des_p = compute_prices(cost_val, structure.commission_rate, logistics, min_margin, desired_margin)
+        art = _artikul_normalize(row.get(key_col))
+        logistics = structure.logistics_for(art)
+        min_p, des_p = compute_prices(cost_val, structure.commission_for(art), logistics, min_margin, desired_margin)
         min_prices.append(min_p)
         desired_prices.append(des_p)
 
@@ -213,7 +217,7 @@ def action_calculate_optimal_prices(repo_root: Path) -> bool:
     if filled_min == 0 and len(df) > 0:
         print("⚠️ Не удалось рассчитать ни одной цены. Проверьте:")
         print(f"   — столбец «{cost_col}»: все значения должны быть положительными числами (можно с запятой);")
-        print(f"   — комиссия из отчёта: {structure.commission_rate*100:.1f}%. Комиссия с маржой не должна превышать 100%.")
+        print(f"   — комиссия (ставка Ozon или средняя из отчёта {structure.commission_rate*100:.1f}%). Комиссия с маржой не должна превышать 100%.")
         print(f"   (Маржа мин/жел: {min_margin*100:.0f}% / {desired_margin*100:.0f}%).")
 
     # Обновляем колонки
@@ -283,6 +287,8 @@ def action_get_current_prices(repo_root: Path) -> bool:
             if art:
                 offer_ids_list.append(art)
     
+        structure.use_ozon_commissions(offer_ids_list)
+        print(f"Комиссия: {structure.commission_summary(offer_ids_list)}.")
         prices_map, marketing_prices_map = get_product_prices_from_ozon(offer_ids_list)
         if prices_map:
             print(f"✅ Получено цен для {len(prices_map)} артикулов")
@@ -317,7 +323,7 @@ def action_get_current_prices(repo_root: Path) -> bool:
             price_for_margin = marketing_price if marketing_price is not None else current_price
             logistics = structure.logistics_for(art)
             logistics_used.append(round(logistics))
-            margin = compute_current_margin(price_for_margin, cost_val, structure.commission_rate, logistics)
+            margin = compute_current_margin(price_for_margin, cost_val, structure.commission_for(art), logistics)
             current_margins.append(round(margin * 100, 2) if margin is not None else None)
             # Прибыль с единицы по той же формуле, что и рентабельность: цена × (1 − комиссия) − логистика ₽ − себестоимость.
             expected_profits.append(round(margin * price_for_margin) if margin is not None else None)

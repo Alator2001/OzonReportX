@@ -16,7 +16,7 @@ def accrual(number, amount, sale=None, commission=None):
     if sale is not None:
         row["posting"] = {"products": [{"commission": {
             "seller_price": money(sale), "sale_commission": money(commission),
-            "sale_amount": money(99999), "bonus": money(888),
+            "sale_amount": money(sale), "bonus": money(888),
         }, "delivery": {"total_accrued": money(-100)}}]}
     return row
 
@@ -48,6 +48,36 @@ class AccrualTests(unittest.TestCase):
             {"date": "2026-09-02", "last_id": ""},
         ])
         self.assertTrue(all(c.args[0].endswith("/v1/finance/accrual/by-day") for c in calls))
+
+    def test_commission_read_from_new_field_when_sale_commission_is_null(self):
+        # Формат Ozon с 01.12.2026: sale_commission = null, сумма комиссии — в commission.
+        row = accrual("order", "255.46", 862, "-169.69")
+        details = row["posting"]["products"][0]["commission"]
+        details["commission"] = details.pop("sale_commission")
+        details["sale_commission"] = None
+        session = self.session({"accruals": [row], "last_id": ""})
+        result = monthly.get_transactions_by_posting("2026-12-01", "2026-12-01", session)
+        self.assertEqual(result["order"][0]["sale_commission"], Decimal("-169.69"))
+        self.assertEqual(result["order"][0]["accruals_for_sale"], Decimal(862))
+
+    def test_revenue_is_sale_amount_not_seller_price(self):
+        # Реальный случай 0144979703-0621-1: seller_price 1809, sale_amount 1202,66, доставка 246,1.
+        row = accrual("order", "622.22", 1809, "-334.34")
+        details = row["posting"]["products"][0]["commission"]
+        details["sale_amount"] = money("1202.66")
+        session = self.session({"accruals": [row], "last_id": ""})
+        result = monthly.get_transactions_by_posting("2026-12-04", "2026-12-04", session)
+        entry = result["order"][0]
+        self.assertEqual(entry["accruals_for_sale"], Decimal("1202.66"))
+        # Логистика в отчёте = итог − выручка − комиссия: только доставка, без скидки по акции.
+        self.assertEqual(entry["amount"] - entry["accruals_for_sale"] - entry["sale_commission"], Decimal("-246.10"))
+
+    def test_missing_commission_in_both_fields_still_fails(self):
+        row = accrual("order", "255.46", 862, "-169.69")
+        row["posting"]["products"][0]["commission"]["sale_commission"] = None
+        session = self.session({"accruals": [row], "last_id": ""})
+        with self.assertRaises(RuntimeError):
+            monthly.get_transactions_by_posting("2026-12-01", "2026-12-01", session)
 
     def test_repeated_cursor_or_malformed_response_fails(self):
         for page in ({}, {"accruals": [], "last_id": "again"},

@@ -261,6 +261,19 @@ def read_costs(root):
         workbook.close()
 
 
+def read_products(root):
+    """nmId -> (артикул, название) из wb_costs.xlsx: в ленте заказов WB есть только nmId."""
+    path = Path(root) / "wb_costs.xlsx"
+    if not path.exists():
+        return {}
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        return {str(row[0]).strip(): (str(row[1] or ""), str(row[2] or ""))
+                for row in workbook["Себестоимость WB"].iter_rows(min_row=2, max_col=3, values_only=True) if row[0]}
+    finally:
+        workbook.close()
+
+
 def summarize(data, costs):
     reports, rows = data["reports"], data["details"]
     if not reports:

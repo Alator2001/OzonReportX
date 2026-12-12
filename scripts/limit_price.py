@@ -194,14 +194,21 @@ def load_economics(repo_root: Path) -> tuple:
     except Exception as exc:
         return {}, f"Прибыль не считается: нет расходов Ozon за прошлый месяц ({exc}). Сформируйте отчёт в «Бизнес-сводке»."
     df, key_col, cost_col = load_costs_df(repo_root / COSTS_FILENAME)
-    economics: Dict[str, Dict[str, float]] = {}
+    costs: Dict[str, float] = {}
     for raw_article, raw_cost in zip(df[key_col], df[cost_col]):
         article = _artikul_normalize(raw_article)
         cost = _number(raw_cost)
         if article and cost:
-            economics[_normalize_offer_id(article)] = {"cost": cost, "commission": structure.commission_rate,
-                                                       "logistics": structure.logistics_for(article)}
-    return economics, f"Расходы Ozon — из отчёта «{report.name}»."
+            costs[_normalize_offer_id(article)] = cost
+    # Комиссия — текущая ставка Ozon по артикулу (с надбавкой бустинга, если товар в нём); средняя по магазину из
+    # отчёта смешивает товары в бустинге и без него. Нет ставки у Ozon — средняя из отчёта.
+    structure.use_ozon_commissions(list(costs))
+    economics: Dict[str, Dict[str, float]] = {}
+    for offer_id, cost in costs.items():
+        economics[offer_id] = {"cost": cost, "commission": structure.commission_for(offer_id),
+                               "logistics": structure.logistics_for(offer_id)}
+    commission_note = structure.commission_summary(list(costs))
+    return economics, f"Логистика — из отчёта «{report.name}», {commission_note}."
 
 
 def boost(entry: Dict[str, Any], price: float) -> Optional[float]:

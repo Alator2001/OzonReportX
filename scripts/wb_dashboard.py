@@ -2,7 +2,8 @@
 
 Экран, шапка («Месяц», «Год», «Обновить», «…») и «Динамика» общие для обоих магазинов; этот модуль отвечает за
 то, что у WB своё: чтение сохранённых финансовых отчётов (wb reports/<ГГГГ-ММ>.json), загрузку месяца из WB
-(«Обновить»), сверку выплат, показатели месяца и блоки «Статусы заказов и возвраты», «Приёмка, хранение и воронка».
+(«Обновить»), сверку выплат, статусы заказов и возвраты, показатели месяца и блоки «Статусы заказов и возвраты»,
+«Приёмка, хранение и воронка».
 
 Отдельной кнопки пересчёта нет: показатели считаются заново из сохранённого отчёта и wb_costs.xlsx при каждом
 открытии сводки и выборе месяца, а Excel перерисовывается, если себестоимость или сверка выплат новее его.
@@ -45,7 +46,8 @@ HELP = {
     "WB Закрыто": "Сколько из начисленного за месяц WB уже вывел вам на счёт. Выведено = всё начисленное по отчётам с начала "
                   "магазина − текущий баланс; деньги закрывают месяцы по порядку, сначала себестоимость.",
     "WB Баланс": "Баланс продавца на WB на момент сверки и сколько из него можно вывести сейчас.",
-    "WB Статусы": "Order Feed и отчёт о возвратах WB — снимок за последние 31 день, не привязан к выбранному месяцу.",
+    "WB Статусы": "Лента заказов и отчёт о возвратах WB за последние 31 день, не привязаны к выбранному месяцу. "
+                  "Загружаются вместе с отчётом кнопкой «Обновить» вверху.",
     "WB Приёмка": "Отдельные отчёты WB за выбранный месяц. Хранение грузится кусками по 8 дней — это может занять несколько минут.",
 }
 
@@ -67,8 +69,7 @@ class WbDashboard:
         self.error = None
         self.busy = False
         self.cancel_event = threading.Event()
-        self.orders = SimpleNamespace(busy=False, cancel=threading.Event(), summary=None, returns=None,
-                                      by_srid={}, text="Ещё не загружены.")
+        self.orders = SimpleNamespace(summary=None, returns=None, by_srid={}, text="")
         self.details = SimpleNamespace(busy=False, cancel=threading.Event(), period=None, acceptance=None,
                                        storage=None, funnel=None, text="Ещё не загружены за этот месяц.")
 
@@ -86,6 +87,7 @@ class WbDashboard:
         self.period = (year, month)
         self.data = self.summary = self.rows = None
         self.error = None
+        self._read_statuses()
         try:
             data = finance.load_report(self.root, year, month)
             costs = finance.read_costs(self.root)
@@ -99,10 +101,28 @@ class WbDashboard:
                 "Не удалось прочитать отчёт WB или wb_costs.xlsx. Закройте файлы в Excel и откройте сводку снова."
             self.write_log(f"Ошибка чтения: {self.error}")
 
+    def _read_statuses(self):
+        """Статусы заказов и возвраты для экрана и Excel — из снимка, который сохраняет «Обновить»."""
+        state = self.orders
+        try:
+            snapshot = wb_orders.load_snapshot(self.root, read_settings(self.root).get("WB_API_TOKEN") or "")
+        except (OSError, ValueError):
+            snapshot = None
+        if not snapshot:
+            state.summary, state.returns, state.by_srid = None, None, {}
+            state.text = "Ещё не загружены: нажмите «Обновить» вверху."
+            return
+        state.summary = wb_orders.summarize(snapshot)
+        state.returns = wb_returns.summarize({"records": snapshot.get("returns") or []})
+        state.by_srid = state.returns["by_srid"]
+        fetched = str(snapshot.get("fetched_at") or "")
+        state.text = (f"На {fetched[8:10]}.{fetched[5:7]} в {fetched[11:16]} · заказов: {state.summary['total']} · "
+                      f"возвратов: {state.returns['total']}")
+
     def _refresh_excel_if_stale(self, data, costs):
         path = wb_report_path(self.root, data["year"], data["month"])
         sources = [finance.report_path(self.root, data["year"], data["month"]), self.root / "wb_costs.xlsx",
-                   self.root / wb_settlement.SETTLEMENT_FILE]
+                   self.root / wb_settlement.SETTLEMENT_FILE, self.root / wb_orders.SNAPSHOT_FILE]
         newest = max((p.stat().st_mtime for p in sources if p.exists()), default=0)
         if path.exists() and path.stat().st_mtime >= newest:
             return
@@ -199,6 +219,15 @@ class WbDashboard:
             finally:
                 client.session.close()
 
+        def fetcher(client_class):
+            def run():
+                client = client_class(token, self.cancel_event, progress.put)
+                try:
+                    return client.fetch()
+                finally:
+                    client.session.close()
+            return run
+
         try:
             data = await self._run(fetch, progress, sync)
             if self.cancel_event.is_set():
@@ -212,6 +241,17 @@ class WbDashboard:
                 await self._run(settle, progress, sync)
             except Exception as exc:  # сбой сверки не отменяет сохранённый месяц
                 self.write_log(f"Сверка выплат WB не обновлена: {exc}")
+            try:
+                feed = await self._run(fetcher(wb_orders.OrderFeedClient), progress, sync)
+                returns = None
+                try:
+                    returns = (await self._run(fetcher(wb_returns.ReturnsClient), progress, sync))["records"]
+                except Exception as exc:  # возвраты остаются из прежнего снимка
+                    self.write_log(f"Возвраты WB не обновлены: {exc}")
+                await asyncio.to_thread(wb_orders.save_snapshot, self.root, feed, token, returns)
+            except Exception as exc:  # без свежих статусов лист «В пути и отмены» строится по прежнему снимку
+                self.write_log(f"Статусы заказов WB не обновлены: {exc}")
+            self._read_statuses()
             sync("Формирую Excel-отчёт WB…")
             await asyncio.to_thread(self._export, data)
             await asyncio.to_thread(wb_monthly_report.refresh_saved, self.root)
@@ -237,55 +277,6 @@ class WbDashboard:
                                        self.details.storage if same else None,
                                        self.details.funnel if same else None)
         self.write_log(f"Excel-отчёт WB обновлён: {path.name}")
-
-    # ── статусы заказов и возвраты (31 день) ──────────────────────────────
-
-    async def load_statuses(self):
-        state = self.orders
-        if state.busy:
-            return
-        state.busy = True
-        state.cancel.clear()
-        progress = queue.Queue()
-        token = read_settings(self.root).get("WB_API_TOKEN") or ""
-
-        def message(text):
-            state.text = text
-            self.on_change()
-
-        message("Подключение к Order Feed WB…")
-
-        def fetch_orders():
-            client = wb_orders.OrderFeedClient(token, state.cancel, progress.put)
-            try:
-                return client.fetch()
-            finally:
-                client.session.close()
-
-        def fetch_returns():
-            client = wb_returns.ReturnsClient(token, state.cancel, progress.put)
-            try:
-                return client.fetch()
-            finally:
-                client.session.close()
-
-        try:
-            orders_data = await self._run(fetch_orders, progress, message)
-            state.summary = wb_orders.summarize(orders_data)
-            returns = wb_returns.summarize(await self._run(fetch_returns, progress, message))
-            state.returns, state.by_srid = returns, returns["by_srid"]
-            state.text = (f"Снимок на {orders_data['fetched_at']} · заказов: {state.summary['total']} · "
-                          f"возвратов: {returns['total']}")
-            self.write_log(state.text)
-            if self.data:
-                await asyncio.to_thread(self._export, self.data)
-        except Exception as exc:
-            known = (wb_orders.OrderFeedError, wb_returns.ReturnsError)
-            state.text = str(exc) if isinstance(exc, known) else "Не удалось загрузить статусы заказов или возвраты WB."
-            self.write_log(f"Ошибка: {state.text}")
-        finally:
-            state.busy = False
-            self.on_change()
 
     # ── приёмка, хранение, воронка за месяц ───────────────────────────────
 
@@ -474,18 +465,18 @@ class WbDashboard:
                             ("Заказы", ui.number(f["orders"]), f"{f['cart_to_order_pct']}% из корзины", None, None),
                             ("Выкупы", ui.number(f["buyouts"]), f"{f['buyout_pct']}%", None, None)]
 
-        def block(title, caption, help_key, state, rows, on_click):
-            button = ft.Button("Обновить", icon=ft.Icons.REFRESH, bgcolor=ui.primary, color="white",
-                               disabled=state.busy or self.busy, on_click=on_click)
-            head = ft.Row([ui.dtext(state.text, 13, pal["muted"], expand=True),
-                           ft.ProgressRing(width=18, height=18, stroke_width=2.2, visible=state.busy), button],
-                          vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        def block(title, caption, help_key, state, rows, on_click=None):
+            head_controls = [ui.dtext(state.text, 13, pal["muted"], expand=True)]
+            if on_click:
+                head_controls += [ft.ProgressRing(width=18, height=18, stroke_width=2.2, visible=state.busy),
+                                  ft.Button("Обновить", icon=ft.Icons.REFRESH, bgcolor=ui.primary, color="white",
+                                            disabled=state.busy or self.busy, on_click=on_click)]
+            head = ft.Row(head_controls, vertical_alignment=ft.CrossAxisAlignment.CENTER)
             body = [head] + ([ui.dash_list("", rows, len(rows), col={"xs": 12})] if rows else [])
             panel = ui.dpanel(ft.Column(body, spacing=10))
             panel.tooltip = HELP.get(help_key)
             return [ui.dash_section_title(title, caption), panel]
 
-        return (block("Статусы заказов и возвраты", "Снимок WB за последние 31 день", "WB Статусы", orders, status_rows,
-                      lambda _e: self.page.run_task(self.load_statuses))
+        return (block("Статусы заказов и возвраты", "Снимок WB за последние 31 день", "WB Статусы", orders, status_rows)
                 + block("Приёмка, хранение и воронка продаж", "Отдельные отчёты WB за выбранный месяц", "WB Приёмка",
                         details, detail_rows, lambda _e: self.page.run_task(self.load_details)))

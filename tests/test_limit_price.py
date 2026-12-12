@@ -26,6 +26,80 @@ def board(participants=None, candidates=None):
     return lp.build_board(context, loaded, "2026-10-22")
 
 
+class CommissionTests(unittest.TestCase):
+    """Комиссия в прибыли — текущая ставка Ozon по артикулу, средняя из отчёта — только запасной вариант."""
+
+    def test_rates_parsed_from_ozon_prices(self):
+        import recommended_prices as rp
+        from unittest.mock import Mock
+        page = {"items": [
+            {"offer_id": "1202", "commissions": {"sales_percent_fbo": 52, "sales_percent_fbs": 50}},
+            {"offer_id": "1102.0", "commissions": {"sales_percent_fbo": 23.5}},
+            {"offer_id": "1103", "commissions": {}},
+        ], "cursor": ""}
+        import requests
+        response = Mock(status_code=200, json=Mock(return_value=page), raise_for_status=Mock())
+        with patch.object(requests.Session, "request", return_value=response) as request:
+            rates = rp.get_sales_commission_rates(["1202", "1102", "1103"])
+        self.assertEqual(rates, {"1202": 0.52, "1102": 0.235})
+        self.assertEqual(request.call_count, 1)
+
+    def test_economics_use_article_rate_and_fall_back_to_report_average(self):
+        import pandas as pd
+        import recommended_prices as rp
+
+        structure = rp.CostStructure(0.42, 281.0, {})
+        costs = pd.DataFrame({"Артикул": ["1202", "1102"], "Себестоимость": [400, 300]})
+        with patch.object(lp, "load_cost_structure", return_value=structure), \
+                patch.object(lp, "load_costs_df", return_value=(costs, "Артикул", "Себестоимость")), \
+                patch.object(rp, "get_sales_commission_rates", return_value={"1202": 0.52}):
+            economics, note = lp.load_economics(Path("/nonexistent"))
+        self.assertEqual(economics["1202"], {"cost": 400.0, "commission": 0.52, "logistics": 281.0})
+        self.assertEqual(economics["1102"]["commission"], 0.42)
+        self.assertIn("у 1 без ставки", note)
+        article = {"economics": economics["1202"], "actions": []}
+        self.assertAlmostEqual(lp.unit_profit(article, 2177), 2177 * 0.48 - 281 - 400)
+
+    def test_min_price_and_margin_use_the_same_article_rate(self):
+        import recommended_prices as rp
+
+        structure = rp.CostStructure(0.409, 185.0, {})
+        with patch.object(rp, "get_sales_commission_rates", return_value={"1102": 0.52}):
+            structure.use_ozon_commissions(["1102", "1101"])
+        self.assertEqual(structure.commission_for("1102"), 0.52)
+        self.assertEqual(structure.commission_for("1102.0"), 0.52)
+        self.assertEqual(structure.commission_for("1101"), 0.409)
+        min_price, _ = rp.compute_prices(250, structure.commission_for("1102"), 185, 0.17, 0.30)
+        # Цена 1239 ниже такой минимальной — и рентабельность при ней ниже 17%: цвета больше не спорят.
+        self.assertGreater(min_price, 1239)
+        self.assertLess(rp.compute_current_margin(1239, 250, structure.commission_for("1102"), 185), 0.17)
+
+
+class AutoRecalcTests(unittest.TestCase):
+    """Синхронизация при входе в «Цены и скидки» сначала пересчитывает минимальную и желательную цену."""
+
+    def run_refresh(self, margins, calc_side_effect=None):
+        import ui_actions
+        calls = []
+        calc = lambda _root: calls.append("calc") or True
+        with patch.object(ui_actions, "load_margin_settings", return_value=margins), \
+                patch.object(ui_actions, "action_calculate_optimal_prices", side_effect=calc_side_effect or calc), \
+                patch.object(ui_actions, "action_get_current_prices_and_actions", side_effect=lambda _root: calls.append("sync") or True), \
+                patch.dict(sys.modules, {"organic_analysis": type(sys)("organic_analysis")}):
+            sys.modules["organic_analysis"].snapshot_after_sync = lambda _root: None
+            code = ui_actions.cmd_refresh_pricing(None)
+        return code, calls
+
+    def test_recalculates_before_sync(self):
+        self.assertEqual(self.run_refresh((0.17, 0.30)), (0, ["calc", "sync"]))
+
+    def test_without_margin_only_syncs(self):
+        self.assertEqual(self.run_refresh((None, None)), (0, ["sync"]))
+
+    def test_failed_recalc_does_not_block_sync(self):
+        self.assertEqual(self.run_refresh((0.17, 0.30), calc_side_effect=RuntimeError("нет отчёта")), (0, ["sync"]))
+
+
 class ThresholdTests(unittest.TestCase):
     def test_elastic_uses_minimum_boost_price(self):
         self.assertEqual(lp.threshold(ELASTIC, {"price_min_elastic": 1200, "max_action_price": 1250}), 1200)

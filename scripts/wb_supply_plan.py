@@ -22,6 +22,7 @@
 import json
 import math
 import sys
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -59,7 +60,9 @@ TIMEOUT = 60
 
 
 class WbSupplyError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
 
 
 def load_settings(root: Path) -> Dict[str, Any]:
@@ -101,18 +104,43 @@ def _normalize(article: Any) -> str:
 
 # ---------------------------------------------------------------- загрузка из WB (только чтение)
 
+RETRY_ATTEMPTS = 4
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
+def _request(method: str, url: str, token: str, **kwargs) -> Any:
+    """Запрос к WB с повторами: таймауты, обрывы связи, 429 и 5xx у WB случаются регулярно.
+    Все запросы плана — только чтение, повторять их безопасно."""
+    path = url.split(".ru")[-1]
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        last = attempt == RETRY_ATTEMPTS
+        try:
+            response = requests.request(method, url, headers={"Authorization": token},
+                                        timeout=(10, TIMEOUT), **kwargs)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if last:
+                raise WbSupplyError(f"WB не ответил на {path} после {RETRY_ATTEMPTS} попыток: {exc}") from exc
+            reason = "нет ответа"
+        else:
+            if response.status_code == 200:
+                return response.json()
+            if response.status_code == 204:  # «нет данных» — без тела
+                return None
+            if response.status_code not in RETRY_STATUSES or last:
+                raise WbSupplyError(f"WB вернул HTTP {response.status_code} на {path}", response.status_code)
+            reason = f"HTTP {response.status_code}"
+        wait = 10 * attempt
+        print(f"· WB: {reason} на {path}, повтор через {wait} с ({attempt}/{RETRY_ATTEMPTS - 1})...", flush=True)
+        time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
 def _get(url: str, token: str, params=None) -> Any:
-    response = requests.get(url, headers={"Authorization": token}, params=params, timeout=TIMEOUT)
-    if response.status_code != 200:
-        raise WbSupplyError(f"WB вернул HTTP {response.status_code} на {url.split('.ru')[-1]}")
-    return response.json()
+    return _request("GET", url, token, params=params)
 
 
 def _post(url: str, token: str, payload: Dict[str, Any]) -> Any:
-    response = requests.post(url, headers={"Authorization": token}, json=payload, timeout=TIMEOUT)
-    if response.status_code != 200:
-        raise WbSupplyError(f"WB вернул HTTP {response.status_code} на {url.split('.ru')[-1]}")
-    return response.json()
+    return _request("POST", url, token, json=payload)
 
 
 def load_recent_orders(token: str, today: date) -> pd.DataFrame:
@@ -201,6 +229,7 @@ def load_cards(token: str) -> Dict[str, Dict[str, Any]]:
     while True:
         body = _post("https://content-api.wildberries.ru/content/v2/get/cards/list", token,
                      {"settings": {"cursor": cursor, "filter": {"withPhoto": -1}}})
+        body = body or {}
         page = body.get("cards") or []
         for card in page:
             article = _normalize(card.get("vendorCode"))
@@ -213,8 +242,41 @@ def load_cards(token: str) -> Dict[str, Dict[str, Any]]:
         cursor = {"limit": 100, "updatedAt": next_cursor.get("updatedAt"), "nmID": next_cursor.get("nmID")}
 
 
+SELLER_STOCK_PAGE = 250000
+
+
 def load_own_stock(token: str, cards: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
-    """Остаток FBS на своих складах WB по артикулам."""
+    """Остаток FBS на своих складах по артикулам — отчётом «Остатки на складах продавца» (один запрос на всё).
+    Отчёт доступен только по Персональному и Сервисному токену; на другом токене (401/403) — старый перебор по складам."""
+    try:
+        return _own_stock_from_report(token, cards)
+    except WbSupplyError as exc:
+        if exc.status not in (401, 403):
+            raise
+        print("· Отчёт об остатках на своих складах недоступен по этому токену — загружаю по складам...", flush=True)
+        return _own_stock_by_warehouses(token, cards)
+
+
+def _own_stock_from_report(token: str, cards: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+    nm_to_article = {nm: article for article, entry in cards.items() for nm in entry["nm_ids"]}
+    chrt_to_article = {chrt: article for article, entry in cards.items() for chrt in entry["chrt_ids"]}
+    result: Dict[str, int] = {}
+    offset = 0
+    while True:
+        body = _post("https://seller-analytics-api.wildberries.ru/api/analytics/v1/stocks-report/seller-warehouses",
+                     token, {"limit": SELLER_STOCK_PAGE, "offset": offset})
+        items = ((body or {}).get("data") or {}).get("items") or []
+        for row in items:
+            article = chrt_to_article.get(row.get("chrtId")) or nm_to_article.get(row.get("nmId"))
+            if article:
+                result[article] = result.get(article, 0) + int(row.get("quantity") or 0)
+        if len(items) < SELLER_STOCK_PAGE:
+            return result
+        offset += SELLER_STOCK_PAGE
+
+
+def _own_stock_by_warehouses(token: str, cards: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+    """Прежний способ: список складов, потом остатки по 1000 размеров на склад."""
     chrt_to_article = {chrt: article for article, entry in cards.items() for chrt in entry["chrt_ids"]}
     result: Dict[str, int] = {}
     warehouses = _get("https://marketplace-api.wildberries.ru/api/v3/warehouses", token)
@@ -223,7 +285,7 @@ def load_own_stock(token: str, cards: Dict[str, Dict[str, Any]]) -> Dict[str, in
         for start in range(0, len(chrt_ids), 1000):
             body = _post(f"https://marketplace-api.wildberries.ru/api/v3/stocks/{warehouse['id']}", token,
                          {"chrtIds": chrt_ids[start:start + 1000]})
-            for row in body.get("stocks") or []:
+            for row in (body or {}).get("stocks") or []:
                 article = chrt_to_article.get(row.get("chrtId"))
                 if article:
                     result[article] = result.get(article, 0) + int(row.get("amount") or 0)
@@ -238,7 +300,7 @@ def load_wb_stock(token: str, cards: Dict[str, Dict[str, Any]]) -> Dict[str, Dic
     while True:
         body = _post("https://seller-analytics-api.wildberries.ru/api/analytics/v1/stocks-report/wb-warehouses", token,
                      {"limit": 1000, "offset": offset})
-        items = (body.get("data") or {}).get("items") or []
+        items = ((body or {}).get("data") or {}).get("items") or []
         for row in items:
             article = nm_to_article.get(row.get("nmId"))
             if not article:

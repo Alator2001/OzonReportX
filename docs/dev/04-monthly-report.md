@@ -63,8 +63,8 @@ main()
 | Поле | Откуда | Смысл |
 |---|---|---|
 | `amount` | `total_amount` | Итог начисления со знаком (что Ozon заплатит или спишет) |
-| `sale_commission` | сумма `posting.products[].commission.sale_commission` | Комиссия за продажу (обычно отрицательная) |
-| `accruals_for_sale` | сумма `commission.seller_price` | Цена продажи по начислению |
+| `sale_commission` | сумма `posting.products[].commission.sale_commission`, а если оно `null` — `commission.commission` | Комиссия за продажу (обычно отрицательная). С 01.12.2026 Ozon отдаёт `sale_commission = null`, сумма — в `commission` (до этого оба поля совпадали) |
+| `accruals_for_sale` | сумма `commission.sale_amount`, в старом формате без него — `commission.seller_price` | Цена продажи по начислению. Итог Ozon: `sale_amount − комиссия − доставка = total_amount`. С 12.2026 `seller_price` бывает выше `sale_amount` (0144979703-0621-1: 1809 против 1202,66) — разница по `seller_price` ушла бы в «Логистику» |
 | `is_return` | `seller_price < 0` | Возврат: Ozon оформляет его отдельным начислением с отрицательной ценой |
 | `has_commission_data` | есть ли у начисления блок `commission` | Отличает «продажа обнулена возвратом» от «начисление продажи ещё не пришло» |
 

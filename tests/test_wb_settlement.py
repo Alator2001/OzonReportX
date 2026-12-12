@@ -138,7 +138,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(wb_monthly_report.refresh_saved(self.root), [path])
         book = load_workbook(path)
         self.assertIn("Хранение", book.sheetnames)
-        self.assertEqual(book["Заказы"]["P2"].value, "Причина возврата: Брак")
+        self.assertEqual(book["Заказы"]["R2"].value, "Причина возврата: Брак")
         self.assertTrue(any(t.startswith("✔  WB полностью рассчитался") for t in self.texts(path)))
         self.assertEqual(book["Сводка"]["G5"].value, "WB ещё должен")
 

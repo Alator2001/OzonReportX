@@ -2,6 +2,7 @@
 import sys
 import tempfile
 import unittest
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -43,11 +44,16 @@ def data(details, reports=None):
 
 
 class OrdersTests(unittest.TestCase):
+    def test_order_date_and_days_to_buyout_in_moscow_time(self):
+        row = sale(orderDt="2026-11-02T20:26:18Z", saleDt="2026-11-07T07:06:42Z")
+        o = design.orders(data([row]), {"1205": Decimal(400)})[0]
+        self.assertEqual((o["order_date"], o["date"], o["days"]), (date(2026, 11, 2), date(2026, 11, 7), 4.4))
+
     def test_order_money_from_wb_details(self):
         rows = design.orders(data([delivery(), sale()]), {"1205": Decimal(400)})
         self.assertEqual(len(rows), 1)
         o = rows[0]
-        self.assertEqual((o["status"], o["scheme"], o["qty"], o["article"]), ("Продажа", "FBS", 1, "1205"))
+        self.assertEqual((o["status"], o["scheme"], o["qty"], o["article"]), ("Выкуплен", "FBS", 1, "1205"))
         self.assertEqual(o["price"], 1004)
         # Цена продавца 1440: WB удержал по ставке 1440 − 852,64 − 40,16 = 547,20 ₽, из них 436 ₽ — скидка покупателю.
         self.assertEqual((o["seller_price"], o["wb_discount"], o["commission"]), (1440, 436, -547.2))
@@ -157,7 +163,7 @@ class WorkbookTests(unittest.TestCase):
         path, _summary = self.build({"1205": Decimal(400)})
         self.assertEqual(path, self.root / "reports" / "WB" / "2026" / "WB Октябрь 2026.xlsx")
         wb = load_workbook(path)
-        self.assertEqual(wb.sheetnames, ["Сводка", "Заказы", "Расходы вне заказов", "Данные"])
+        self.assertEqual(wb.sheetnames, ["Сводка", "Заказы", "Расходы вне заказов", "В пути и отмены", "Данные"])
         self.assertEqual(wb["Данные"].sheet_state, "hidden")
         self.assertEqual(wb["Данные"]["P1"].value, "Общая выручка")       # прежняя раскладка для AI-ассистента
         self.assertEqual(wb.active.title, "Сводка")
@@ -190,9 +196,30 @@ class WorkbookTests(unittest.TestCase):
     def test_orders_sheet(self):
         path, _summary = self.build({"1205": Decimal(400)})
         ws = load_workbook(path)["Заказы"]
-        self.assertEqual(ws["B1"].value, "Номер заказа (srid)")
-        self.assertEqual((ws["B2"].value, ws["I1"].value, ws["I2"].value, ws["O2"].value), ("s1", "Скидка WB (оплатил WB)", 436, 335.64))
-        self.assertTrue(str(ws["O3"].value).startswith("=SUBTOTAL(109,O2:O2)"))
+        self.assertEqual(ws["D1"].value, "Номер заказа (srid)")
+        self.assertEqual((ws["D2"].value, ws["K1"].value, ws["K2"].value, ws["Q2"].value), ("s1", "Скидка WB (оплатил WB)", 436, 335.64))
+        self.assertTrue(str(ws["Q3"].value).startswith("=SUBTOTAL(109,Q2:Q2)"))
+
+    def test_pipeline_sheet_lists_transit_and_cancels(self):
+        cancel = delivery(rrdId=3, srid="c1", sellerOperName="Доставка", bonusTypeName="К клиенту при отмене", title="Доска",
+                          deliveryService="93.73", saleDt="2026-10-20T21:19:00Z", orderDt="2026-10-10T09:00:00Z")
+        back = dict(cancel, rrdId=4, bonusTypeName="От клиента при отмене", deliveryService="55.14")
+        payload = data([delivery(), sale(), cancel, back])
+        pipeline = {"fetched_at": "2026-10-27T12:00:00", "products": {"1205": ("1205", "Доска")},
+                    "orders": [{"srid": "t1", "status": "created", "nmId": 1205, "createdAt": "2026-10-25T23:30:00+03:00",
+                                "isMp": True, "destinationCity": "Гагарин", "sellerPrice": 950},
+                               {"srid": "b1", "status": "buyout", "nmId": 1205, "createdAt": "2026-10-25T10:00:00+03:00"}],
+                    "cancels": {"c1": {"srid": "c1", "cancelType": "receipt", "updatedAt": "2026-10-21T00:19:00+03:00"},
+                                "c2": {"srid": "c2", "cancelType": "app", "nmId": 1205, "createdAt": "2026-10-20T08:00:00+03:00",
+                                       "updatedAt": "2026-10-21T10:00:00+03:00"},
+                                "old": {"srid": "old", "cancelType": "app", "updatedAt": "2026-09-30T10:00:00+03:00"}}}
+        transit = design.in_transit(payload, {"1205": Decimal(400)}, pipeline)
+        self.assertEqual([(o["srid"], o["days"], o["cost"]) for o in transit], [("t1", 2, 400.0)])
+        cancels = design.cancellations(payload, pipeline)
+        self.assertEqual([(o["srid"], o["type"], o["logistics"]) for o in cancels],
+                         [("c1", "Отказ при получении", -148.87), ("c2", "Отказ до получения", 0.0)])
+        self.assertEqual(cancels[0]["date"], date(2026, 10, 21))             # 21:19 UTC — уже следующий день по Москве
+        self.assertEqual(design.in_transit(dict(payload, month=9), {}, pipeline), [])  # снимок только про текущий месяц
 
     def test_extra_sheets_are_styled_once(self):
         payload = data([delivery(), sale()])
@@ -201,7 +228,7 @@ class WorkbookTests(unittest.TestCase):
         wb_monthly_report.refresh_saved(self.root)   # перерисовка не добавляет вторую таблицу и вторые итоги
         book = load_workbook(path)
         ws = book["Хранение"]
-        self.assertEqual(book.sheetnames, ["Сводка", "Заказы", "Расходы вне заказов", "Хранение", "Данные"])
+        self.assertEqual(book.sheetnames, ["Сводка", "Заказы", "Расходы вне заказов", "В пути и отмены", "Хранение", "Данные"])
         self.assertEqual(len(ws.tables), 1)
         self.assertEqual((ws["A3"].value, ws["C3"].value), ("Итого", "=SUBTOTAL(109,C2:C2)"))
         self.assertEqual(ws["C2"].number_format, design.MONEY)

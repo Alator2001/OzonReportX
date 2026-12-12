@@ -15,7 +15,7 @@
 - прибыль — начислено WB − себестоимость.
 """
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from openpyxl.formatting.rule import CellIsRule, DataBarRule, FormulaRule
 from openpyxl.styles import Alignment, Border, Font, Side
@@ -28,8 +28,15 @@ from scripts.report_design import (
     RUB, RUB_KOP, RUB_SIGNED, TEXT, fill, header_row, section, table, thin, widths,
 )
 
-STATUS = {"продажа": "Продажа", "возврат": "Возврат"}
-VISUAL_SHEETS = ["Сводка", ORDERS, CHARGES]
+STATUS = {"продажа": "Выкуплен", "возврат": "Возврат"}
+SOLD = STATUS["продажа"]
+PIPELINE = "В пути и отмены"
+VISUAL_SHEETS = ["Сводка", ORDERS, CHARGES, PIPELINE]
+MOSCOW = timezone(timedelta(hours=3))
+CANCEL_LOGISTICS = "Логистика отменённых заказов (туда и обратно)"
+# Типы отмен ленты заказов WB (dev.wildberries.ru, раздел order-feed, поле cancelType).
+CANCEL_TYPES = {"app": "Отказ до получения", "receipt": "Отказ при получении", "expire": "Истёк срок получения",
+                "other": "Иное"}
 # Понятные названия операций WB, не привязанных к заказам месяца.
 CHARGE_NAMES = {
     "Логистика": "Логистика по заказам других месяцев",
@@ -77,6 +84,15 @@ def _date(text):
         return None
 
 
+def _moment(text):
+    """Время WB по Москве: финансовые отчёты отдают его в UTC («Z»), лента заказов — с +03:00."""
+    try:
+        moment = datetime.fromisoformat(str(text or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.astimezone(MOSCOW).replace(tzinfo=None) if moment.tzinfo else moment
+
+
 # ── Данные ─────────────────────────────────────────────────────────────────
 
 def orders(data, costs, returns_by_srid=None):
@@ -88,7 +104,7 @@ def orders(data, costs, returns_by_srid=None):
         if not srid:
             continue
         o = by_srid.setdefault(srid, {
-            "srid": srid, "date": None, "name": "", "article": "", "scheme": "", "ops": [], "qty": defaultdict(float),
+            "srid": srid, "date": None, "order_date": None, "days": None, "name": "", "article": "", "scheme": "", "ops": [], "qty": defaultdict(float),
             "price": 0.0, "seller_price": 0.0, "wb_discount": 0.0, "commission": 0.0, "acquiring": 0.0,
             "logistics": 0.0, "accrued": 0.0})
         o["logistics"] -= _n(row.get("deliveryService"))
@@ -110,9 +126,14 @@ def orders(data, costs, returns_by_srid=None):
         o["name"] = o["name"] or str(row.get("title") or "")
         o["article"] = o["article"] or str(row.get("vendorCode") or "")
         o["scheme"] = o["scheme"] or scheme(row.get("officeName"))
-        day = _date(row.get("saleDt") or row.get("rrDate"))
-        if day and (o["date"] is None or day < o["date"]):
-            o["date"] = day
+        sold = _moment(row.get("saleDt") or row.get("rrDate"))
+        if sold and (o["date"] is None or sold.date() < o["date"]):
+            o["date"] = sold.date()
+        ordered = _moment(row.get("orderDt"))
+        if ordered:
+            o["order_date"] = o["order_date"] or ordered.date()
+            if operation == "продажа" and sold and sold >= ordered:
+                o["days"] = round((sold - ordered).total_seconds() / 86400, 1)
     result = []
     for o in by_srid.values():
         if not o["ops"]:
@@ -131,7 +152,7 @@ def orders(data, costs, returns_by_srid=None):
         if missing:
             notes.append("нет себестоимости в wb_costs.xlsx")
         result.append({
-            "date": o["date"], "srid": o["srid"], "name": o["name"], "article": o["article"], "scheme": o["scheme"],
+            "date": o["date"], "order_date": o["order_date"], "days": o["days"], "srid": o["srid"], "name": o["name"], "article": o["article"], "scheme": o["scheme"],
             "status": " и ".join(o["ops"]).capitalize(), "qty": sum(o["qty"].values()),
             "price": round(o["price"], 2), "seller_price": round(o["seller_price"], 2),
             "wb_discount": round(o["wb_discount"], 2), "commission": round(o["commission"], 2), "acquiring": round(o["acquiring"], 2),
@@ -266,7 +287,7 @@ def profit_lines(summary, rows):
 
 def order_stats(data, rows):
     """Блок «Заказы»: с продажей, по схемам, возвраты, средняя скидка WB покупателю (доля или None)."""
-    sales = [o for o in rows if "Продажа" in o["status"]]
+    sales = [o for o in rows if SOLD in o["status"]]
     by_scheme = defaultdict(int)
     for o in sales:
         by_scheme[o["scheme"] or "не указано"] += 1
@@ -284,7 +305,7 @@ def build_summary(ws, title_month, created, data, summary, rows, settlement=None
     payout = float(summary.get("payout") or 0)
     profit = summary.get("profit")
     profit = float(profit) if profit is not None else None
-    sales = [o for o in rows if "Продажа" in o["status"]]
+    sales = [o for o in rows if SOLD in o["status"]]
 
     ws["B2"] = f"Wildberries · {title_month}"
     ws["B2"].font = Font(size=22, bold=True, color=TEXT)
@@ -445,50 +466,52 @@ def build_summary(ws, title_month, created, data, summary, rows, settlement=None
 # ── Лист «Заказы» ──────────────────────────────────────────────────────────
 
 def build_orders(ws, rows):
-    heads = ["Дата продажи", "Номер заказа (srid)", "Товар", "Артикул", "Схема", "Статус", "Кол-во", "Цена продажи",
-             "Скидка WB (оплатил WB)", "Комиссия WB", "Эквайринг", "Логистика", "Начислено WB", "Себестоимость", "Прибыль",
-             "Комментарий"]
+    heads = ["Дата заказа", "Дата продажи", "Дней до выкупа", "Номер заказа (srid)", "Товар", "Артикул", "Схема", "Статус",
+             "Кол-во", "Цена продажи", "Скидка WB (оплатил WB)", "Комиссия WB", "Эквайринг", "Логистика", "Начислено WB",
+             "Себестоимость", "Прибыль", "Комментарий"]
     header_row(ws, 1, heads)
     for i, o in enumerate(rows, start=2):
-        values = [o["date"], o["srid"], o["name"], o["article"], o["scheme"], o["status"], o["qty"], o["price"],
-                  o["wb_discount"], o["commission"], o["acquiring"], o["logistics"], o["accrued"], o["cost"], o["profit"],
-                  o["note"]]
+        values = [o["order_date"], o["date"], o["days"], o["srid"], o["name"], o["article"], o["scheme"], o["status"],
+                  o["qty"], o["price"], o["wb_discount"], o["commission"], o["acquiring"], o["logistics"], o["accrued"],
+                  o["cost"], o["profit"], o["note"]]
         for col, v in enumerate(values, start=1):
             ws.cell(row=i, column=col, value=v)
-        ws.cell(row=i, column=1).number_format = DATE
-        ws.cell(row=i, column=1).alignment = Alignment(horizontal="left")
-        ws.cell(row=i, column=7).number_format = INT
-        for col in range(8, 16):
-            ws.cell(row=i, column=col).number_format = RUB_KOP if col == 15 else MONEY
+        for col in (1, 2):
+            ws.cell(row=i, column=col).number_format = DATE
+            ws.cell(row=i, column=col).alignment = Alignment(horizontal="left")
+        ws.cell(row=i, column=3).number_format = "0.0"
+        ws.cell(row=i, column=9).number_format = INT
+        for col in range(10, 18):
+            ws.cell(row=i, column=col).number_format = RUB_KOP if col == 17 else MONEY
     last = len(rows) + 1
-    widths(ws, {"A": 13, "B": 24, "C": 46, "D": 11, "E": 8, "F": 18, "G": 9, "H": 14, "I": 15, "J": 14, "K": 12, "L": 13,
-                "M": 15, "N": 15, "O": 14, "P": 40})
+    widths(ws, {"A": 12, "B": 12, "C": 9, "D": 16, "E": 40, "F": 11, "G": 8, "H": 18, "I": 9, "J": 14, "K": 15, "L": 14,
+                "M": 12, "N": 13, "O": 15, "P": 15, "Q": 14, "R": 40})
     if not rows:
         # Таблица Excel без строк данных — повреждённый файл; пустой месяц — только шапка и пояснение.
         ws.cell(row=2, column=1, value="Заказов в этом месяце нет").font = Font(italic=True, color=MUTED)
         return
-    table(ws, f"A1:P{last}", "ЗаказыWB", "TableStyleLight8")
+    table(ws, f"A1:R{last}", "ЗаказыWB", "TableStyleLight8")
     total = last + 1
     ws.cell(row=total, column=1, value="Итого (по видимым строкам)").font = Font(bold=True)
-    for col in range(7, 16):
+    for col in range(9, 18):
         letter = get_column_letter(col)
         c = ws.cell(row=total, column=col, value=f"=SUBTOTAL(109,{letter}2:{letter}{last})")
-        c.number_format = INT if col == 7 else (RUB_KOP if col == 15 else MONEY)
+        c.number_format = INT if col == 9 else (RUB_KOP if col == 17 else MONEY)
         c.font = Font(bold=True)
-    for col in range(1, 17):
+    for col in range(1, 19):
         ws.cell(row=total, column=col).fill = fill(PRIMARY_SOFT)
         ws.cell(row=total, column=col).border = Border(top=Side(style="medium", color=PRIMARY))
     ws.row_dimensions[1].height = 36
-    ws.freeze_panes = "D2"
-    ws.conditional_formatting.add(f"F2:F{last}", CellIsRule(operator="equal", formula=['"Возврат"'],
+    ws.freeze_panes = "F2"
+    ws.conditional_formatting.add(f"H2:H{last}", CellIsRule(operator="equal", formula=['"Возврат"'],
                                                             font=Font(color=DANGER), fill=fill(DANGER_SOFT)))
-    ws.conditional_formatting.add(f"F2:F{last}", CellIsRule(operator="equal", formula=['"Продажа и возврат"'],
+    ws.conditional_formatting.add(f"H2:H{last}", CellIsRule(operator="equal", formula=[f'"{SOLD} и возврат"'],
                                                             font=Font(color=MUTED), fill=fill(BG)))
-    ws.conditional_formatting.add(f"I2:I{last}", CellIsRule(operator="greaterThan", formula=["0"],
+    ws.conditional_formatting.add(f"K2:K{last}", CellIsRule(operator="greaterThan", formula=["0"],
                                                             font=Font(color=PRIMARY)))
-    ws.conditional_formatting.add(f"O2:O{last}", CellIsRule(operator="lessThan", formula=["0"],
+    ws.conditional_formatting.add(f"Q2:Q{last}", CellIsRule(operator="lessThan", formula=["0"],
                                                             font=Font(color=DANGER, bold=True), fill=fill(DANGER_SOFT)))
-    ws.conditional_formatting.add(f"N2:O{last}", FormulaRule(formula=['ISBLANK($N2)'], fill=fill(ACCENT_SOFT)))
+    ws.conditional_formatting.add(f"P2:Q{last}", FormulaRule(formula=['ISBLANK($P2)'], fill=fill(ACCENT_SOFT)))
 
 
 # ── Сборка ─────────────────────────────────────────────────────────────────
@@ -508,12 +531,13 @@ def charges(data):
         comment = str(row.get("bonusTypeName") or "") or None
         name = CHARGE_NAMES.get(operation, operation)
         if operation in ("Логистика", "Доставка") and "отмен" in (comment or "").lower():
-            name = "Логистика отменённых заказов (туда и обратно)"
+            name = CANCEL_LOGISTICS
         article = str(row.get("vendorCode") or "")
         result.append({"name": name, "operation": operation, "amount": round(effect(row), 2),
                        "date": _date(row.get("rrDate") or row.get("dateFrom")), "article": article,
                        "srid": srid if article else "",  # у хранения и вывода денег srid — служебный, не номер заказа
-                       "comment": comment})
+                       "comment": comment, "title": str(row.get("title") or ""),
+                       "moment": _moment(row.get("saleDt")), "ordered": _moment(row.get("orderDt"))})
     return result
 
 
@@ -570,6 +594,116 @@ def build_charges(ws, items):
     widths(ws, {"A": 44, "B": 14, "C": 12, "D": 11, "E": 44, "F": 50})
 
 
+# ── Лист «В пути и отмены» ─────────────────────────────────────────────────
+
+def _product(pipeline, nm_id):
+    return (pipeline or {}).get("products", {}).get(str(nm_id), ("", ""))
+
+
+def in_transit(data, costs, pipeline):
+    """Заказы, ещё не выкупленные на момент снимка. Снимок — про «сейчас», поэтому только в отчёте его месяца."""
+    fetched = _date((pipeline or {}).get("fetched_at"))
+    if not fetched or (fetched.year, fetched.month) != (data["year"], data["month"]):
+        return []
+    result = []
+    for row in pipeline["orders"]:
+        if row.get("status") != "created":
+            continue
+        ordered = _moment(row.get("createdAt"))
+        article, name = _product(pipeline, row.get("nmId"))
+        cost = costs.get(str(row.get("nmId")))
+        result.append({"order_date": ordered.date() if ordered else None,
+                       "days": (fetched - ordered.date()).days if ordered else None, "srid": row.get("srid"),
+                       "name": name, "article": article, "scheme": "FBS" if row.get("isMp") else "FBW",
+                       "city": row.get("destinationCity"), "price": row.get("sellerPrice"),
+                       "cost": float(cost) if cost is not None else None})
+    return sorted(result, key=lambda o: (o["order_date"] or date.min, o["srid"] or ""))
+
+
+def cancellations(data, pipeline):
+    """Отмены месяца: с логистикой — из финансового отчёта (суммы те же, что в «Расходах вне заказов»),
+    без неё — из ленты заказов WB. Выкупа по ним не было, себестоимость не списывается."""
+    known = (pipeline or {}).get("cancels") or {}
+    found = {}
+    for item in charges(data):
+        if item["name"] != CANCEL_LOGISTICS:
+            continue
+        o = found.setdefault(item["srid"], {"date": item["moment"].date() if item["moment"] else item["date"],
+                                            "order_date": item["ordered"].date() if item["ordered"] else None,
+                                            "srid": item["srid"], "name": item["title"], "article": item["article"],
+                                            "logistics": 0.0})
+        o["logistics"] = round(o["logistics"] + item["amount"], 2)
+    for srid, row in known.items():
+        moment = _moment(row.get("updatedAt"))
+        if srid in found or not moment or (moment.year, moment.month) != (data["year"], data["month"]):
+            continue
+        ordered = _moment(row.get("createdAt"))
+        article, name = _product(pipeline, row.get("nmId"))
+        found[srid] = {"date": moment.date(), "order_date": ordered.date() if ordered else None, "srid": srid,
+                       "name": name, "article": article, "logistics": 0.0}
+    for o in found.values():
+        o["type"] = CANCEL_TYPES.get((known.get(o["srid"]) or {}).get("cancelType"), "Нет данных WB")
+    return sorted(found.values(), key=lambda o: (o["date"] or date.min, o["srid"]))
+
+
+def _spaced(value, digits):
+    return f"{value:,.{digits}f}".replace(",", " ").replace(".", ",")
+
+
+def _rows(ws, start, heads, rows, formats):
+    """Шапка и строки таблицы; rows — списки значений, formats — {номер колонки: формат}. Возвращает следующую строку."""
+    header_row(ws, start, heads)
+    for i, values in enumerate(rows, start=start + 1):
+        for col, value in enumerate(values, start=1):
+            cell = ws.cell(row=i, column=col, value=value)
+            cell.border = Border(bottom=thin)
+            if col in formats:
+                cell.number_format = formats[col]
+            if formats.get(col) == DATE:
+                cell.alignment = Alignment(horizontal="left")
+    return start + len(rows) + 1
+
+
+def build_pipeline(ws, data, transit, cancels, pipeline):
+    ws.sheet_view.showGridLines = False
+    ws["A1"] = "Заказы в пути и отмены"
+    ws["A1"].font = Font(size=16, bold=True)
+    fetched = _date((pipeline or {}).get("fetched_at"))
+    ws["A2"] = (f"Статусы WB на {fetched:%d.%m.%Y}. " if fetched else "Статусы заказов из WB ещё не загружены: нажмите «Обновить». ") + \
+        "Возвраты выкупленных товаров — на листе «Заказы»."
+    ws["A2"].font = Font(size=10, color=MUTED)
+
+    def block(row, title, note):
+        ws.cell(row=row, column=1, value=title).font = Font(size=13, bold=True)
+        ws.cell(row=row + 1, column=1, value=note).font = Font(size=10, color=MUTED)
+        return row + 2
+
+    current = fetched and (fetched.year, fetched.month) == (data["year"], data["month"])
+    price = sum(o["price"] or 0 for o in transit)
+    summary = (f"Заказов: {len(transit)}, по вашей цене {_spaced(price, 0)} ₽. " if transit else "") + \
+        "В прибыль не входят: денег за них ещё нет, часть могут отменить."
+    row = block(4, "В пути и в обработке", summary if current or not fetched else
+                "Статусы WB показывают только текущее состояние, поэтому заказы в пути есть лишь в отчёте текущего месяца.")
+    if transit:
+        row = _rows(ws, row, ["Дата заказа", "Дней с заказа", "Номер заказа (srid)", "Товар", "Артикул", "Схема", "Город",
+                              "Ваша цена", "Себестоимость"],
+                    [[o["order_date"], o["days"], o["srid"], o["name"], o["article"], o["scheme"], o["city"], o["price"], o["cost"]]
+                     for o in transit], {1: DATE, 2: INT, 8: MONEY, 9: MONEY})
+    elif current:
+        ws.cell(row=row, column=1, value="Заказов в пути нет").font = Font(italic=True, color=MUTED)
+        row += 1
+    logistics = round(sum(o["logistics"] for o in cancels), 2)
+    row = block(row + 2, "Отмены", f"Заказов: {len(cancels)}, логистика {_spaced(abs(logistics), 2)} ₽ — уже вычтена из прибыли. "
+                "Выкупа не было, себестоимость не списана.")
+    if cancels:
+        _rows(ws, row, ["Дата отмены", "Дата заказа", "Номер заказа (srid)", "Товар", "Артикул", "Тип отмены", "Логистика"],
+              [[o["date"], o["order_date"], o["srid"], o["name"], o["article"], o["type"], o["logistics"]] for o in cancels],
+              {1: DATE, 2: DATE, 7: MONEY})
+    else:
+        ws.cell(row=row, column=1, value="Отмен в этом месяце нет").font = Font(italic=True, color=MUTED)
+    widths(ws, {"A": 13, "B": 13, "C": 24, "D": 46, "E": 11, "F": 22, "G": 20, "H": 13, "I": 14})
+
+
 # ── Приёмка, хранение, воронка ─────────────────────────────────────────────
 
 def style_extra(ws, formats):
@@ -614,10 +748,11 @@ def saved_returns(ws):
             for r in rows if len(r) > reason and r[number] and (r[reason] or (status is not None and len(r) > status and r[status]))}
 
 
-def apply(wb, title, data, costs, returns_by_srid=None, settlement=None):
+def apply(wb, title, data, costs, returns_by_srid=None, settlement=None, pipeline=None):
     """Спрятать прежний лист «Заказы» под именем «Данные» и построить «Сводку» и «Заказы» по данным WB.
 
     returns_by_srid=None — взять причины возвратов из «Данных» (перерисовка готового отчёта без запросов к WB).
+    pipeline — снимок ленты заказов для листа «В пути и отмены» (wb_monthly_report._pipeline).
     """
     hidden = DATA_SHEETS[ORDERS]
     if hidden not in wb.sheetnames:
@@ -634,6 +769,8 @@ def apply(wb, title, data, costs, returns_by_srid=None, settlement=None):
     build_summary(wb.create_sheet("Сводка", 0), title, created, data, summary, rows, settlement)
     build_orders(wb.create_sheet(ORDERS, 1), rows)
     build_charges(wb.create_sheet(CHARGES, 2), charges(data))
+    build_pipeline(wb.create_sheet(PIPELINE, 3), data, in_transit(data, costs, pipeline), cancellations(data, pipeline),
+                   pipeline)
     for name, formats in EXTRA_SHEETS.items():
         if name in wb.sheetnames:
             style_extra(wb[name], formats)

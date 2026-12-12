@@ -1,7 +1,10 @@
+from pathlib import Path
+import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
+from scripts import wb_dashboard as dashboard
 from scripts import wb_orders as feed
 import test_technical_fixes as technical
 
@@ -81,6 +84,53 @@ class WBOrderFeedTests(unittest.TestCase):
         with patch.object(feed, "_next_request", 0):
             with self.assertRaises(feed.OrderFeedError):
                 client.request({})
+
+
+class StatusSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def save(self, orders, returns=None):
+        feed.save_snapshot(self.root, {"fetched_at": "2026-11-09T00:24:13", "orders": orders}, "token", returns)
+
+    def dashboard(self):
+        return dashboard.WbDashboard(root=self.root, page=None, months=[], ui=MagicMock(), log=lambda _m: None,
+                                     reveal=None, set_sync=None, on_change=None, toast=None)
+
+    def test_cancels_accumulate_and_returns_survive_a_failed_load(self):
+        self.save([order("cancel", srid="c1")], [{"srid": "r1"}])
+        self.save([order("cancel", srid="c2")])
+        snapshot = feed.load_snapshot(self.root, "token")
+        self.assertEqual(set(snapshot["cancels"]), {"c1", "c2"})
+        self.assertEqual(snapshot["returns"], [{"srid": "r1"}])
+        self.save([], [])
+        self.assertEqual(feed.load_snapshot(self.root, "token")["returns"], [])    # пустой ответ WB — возвратов нет
+
+    def test_snapshot_of_another_account_is_ignored(self):
+        self.save([order()])
+        self.assertIsNone(feed.load_snapshot(self.root, "other"))
+
+    def test_dashboard_shows_statuses_from_snapshot_without_its_own_button(self):
+        self.save([order("created", True), order("cancel", True, srid="c1")],
+                  [{"srid": "r1", "reason": "Возврат брака", "status": "В пути"}])
+        board = self.dashboard()
+        with patch.object(dashboard, "read_settings", return_value={"WB_API_TOKEN": "token"}):
+            board._read_statuses()
+        self.assertEqual((board.orders.summary["in_progress"], board.orders.summary["cancelled"]), (1, 1))
+        self.assertEqual(board.orders.by_srid["r1"]["reason"], "Возврат брака")
+        self.assertEqual(board.orders.text, "На 09.11 в 00:24 · заказов: 2 · возвратов: 1")
+        with patch.object(dashboard.ft, "Button") as button, patch.object(dashboard.ft, "Row"), \
+                patch.object(dashboard.ft, "Column"), patch.object(dashboard.ft, "ProgressRing"):
+            board.extra_sections()
+        self.assertEqual(button.call_count, 1)                                    # осталась только у приёмки и воронки
+
+    def test_dashboard_without_snapshot_asks_to_refresh(self):
+        board = self.dashboard()
+        board._read_statuses()
+        self.assertIsNone(board.orders.summary)
+        self.assertIn("«Обновить»", board.orders.text)
 
 
 if __name__ == "__main__":

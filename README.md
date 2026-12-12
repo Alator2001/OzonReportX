@@ -13,7 +13,7 @@
 
 ### [⬇️ Скачать для Windows и macOS](https://github.com/Alator2001/OzonReportX/releases/latest)
 
-Версия **3.5.0** · без установки Python · данные не покидают ваш компьютер
+Версия **3.6.0** · без установки Python · данные не покидают ваш компьютер
 
 </div>
 

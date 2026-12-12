@@ -358,8 +358,14 @@ def get_transactions_by_posting(date_from, date_to, session: Optional[requests.S
                         details = product.get("commission")
                         if details:
                             has_commission_data = True
-                            sale += _accrual_money(details["seller_price"])
-                            commission += _accrual_money(details["sale_commission"])
+                            # Выручка — sale_amount: от неё Ozon считает итог (sale_amount − комиссия −
+                            # доставка = total_amount). seller_price бывает выше (заказ 0144979703-0621-1:
+                            # 1809 против 1202,66), и разница попадала бы в «Логистику». Старый формат
+                            # без sale_amount — по seller_price.
+                            sale += _accrual_money(details.get("sale_amount") or details["seller_price"])
+                            # С 01.12.2026 Ozon отдаёт sale_commission = null, а комиссию — в поле
+                            # commission (до этого оба поля приходили с одинаковой суммой).
+                            commission += _accrual_money(details.get("sale_commission") or details.get("commission"))
                     result.setdefault(number, []).append({
                         "amount": _accrual_money(accrual["total_amount"]),
                         "sale_commission": commission,

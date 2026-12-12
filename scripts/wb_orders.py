@@ -3,11 +3,17 @@ Orders/Sales statistics methods. Source: dev.wildberries.ru/en/docs/openapi/anal
 """
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
 import threading
 import time
 
 import requests
 
+from scripts.file_io import atomic_output_path
+from scripts.wb_finance import identity
+
+SNAPSHOT_FILE = "wb reports/orders_feed.json"
 BASE = "https://seller-analytics-api.wildberries.ru/api/analytics/v1/order-feed"
 MAX_LOOKBACK_DAYS = 31
 PAGE_LIMIT = 1000
@@ -102,6 +108,31 @@ class OrderFeedClient:
         self.check_cancel()
         return {"version": 1, "fetched_at": datetime.now().isoformat(timespec="seconds"),
                 "period_days": days, "orders": orders}
+
+
+def load_snapshot(root, token):
+    """Последний сохранённый снимок ленты заказов этого кабинета или None."""
+    path = Path(root) / SNAPSHOT_FILE
+    if not path.exists():
+        return None
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    return snapshot if snapshot.get("account") == identity(token) else None
+
+
+def save_snapshot(root, data, token, returns=None):
+    """Сохранить снимок для сводки и отчётов. Лента видит только 31 день, поэтому отмены копятся: иначе в отчётах
+    прошлых месяцев тип отмены пропадал бы при каждой перерисовке. returns=None — возвраты не обновились, остаются прежние."""
+    previous = load_snapshot(root, token) or {}
+    cancels = dict(previous.get("cancels") or {})
+    cancels.update({row["srid"]: row for row in data["orders"] if row.get("status") == "cancel" and row.get("srid")})
+    path = Path(root) / SNAPSHOT_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_output_path(path) as temporary:
+        temporary.write_text(json.dumps({"version": 1, "account": identity(token), "fetched_at": data["fetched_at"],
+                                         "orders": data["orders"], "cancels": cancels,
+                                         "returns": previous.get("returns") or [] if returns is None else returns},
+                                        ensure_ascii=False),
+                             encoding="utf-8")
 
 
 def _bucket(orders):

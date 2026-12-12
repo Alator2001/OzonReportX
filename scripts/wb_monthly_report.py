@@ -11,8 +11,9 @@ from openpyxl import load_workbook
 
 from scripts.file_io import atomic_output_path, excel_writer
 from scripts import wb_finance as finance
+from scripts.marketplace_settings import read_settings
 from scripts.report_paths import MONTHS, wb_report_path
-from scripts import wb_report_design, wb_settlement
+from scripts import wb_orders, wb_report_design, wb_settlement
 from scripts.file_io import save_workbook_atomic
 from scripts.report_paths import wb_report_files
 
@@ -75,11 +76,17 @@ def build(root, data, costs, returns_by_srid=None, acceptance=None, storage=None
         workbook = load_workbook(temporary)
         try:
             wb_report_design.apply(workbook, f"{MONTHS[data['month'] - 1]} {data['year']}", data, costs,
-                                   returns_by_srid, wb_settlement.settle(root, costs))
+                                   returns_by_srid, wb_settlement.settle(root, costs), _pipeline(root))
             workbook.save(temporary)
         finally:
             workbook.close()
     return output_file
+
+
+def _pipeline(root):
+    """Снимок ленты заказов и названия товаров для листа «В пути и отмены»; снимка нет — None."""
+    snapshot = wb_orders.load_snapshot(root, read_settings(root).get("WB_API_TOKEN") or "")
+    return {**snapshot, "products": finance.read_products(root)} if snapshot else None
 
 
 def _saved_extras(path):
@@ -242,7 +249,8 @@ def refresh_month(root, data, costs, settlement=None):
         if "Данные" not in workbook.sheetnames:
             workbook.close()
             return build(root, data, costs)
-        wb_report_design.apply(workbook, f"{MONTHS[data['month'] - 1]} {data['year']}", data, costs, None, settlement)
+        wb_report_design.apply(workbook, f"{MONTHS[data['month'] - 1]} {data['year']}", data, costs, None, settlement,
+                               _pipeline(root))
         save_workbook_atomic(workbook, path)
         return path
     finally:
