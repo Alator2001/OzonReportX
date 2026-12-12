@@ -61,8 +61,9 @@ python в сборке нет, поэтому команда — `[сборка,
 
 Результат — `dist/OzonReportX-<версия>-macOS-<arm64|x86_64>.zip` или `dist/OzonReportX-<версия>-Windows.zip`
 (~120 МБ). PyInstaller собирает только под текущую ОС и архитектуру. `flet pack` очищает `build/` и `dist/`,
-поэтому иконки и сам скрипт лежат в `packaging/`. Иконки (`icon.icns`, `icon.ico`, `icon.png`) сделаны из
-`img/ozonreportx-mark.svg`.
+поэтому иконки и сам скрипт лежат в `packaging/`. Иконки (`icon.icns`, `icon.ico`, `icon.png` 1024 px) сделаны из
+одной картинки с прозрачным фоном; уменьшенная копия для приложения, сайта и README — `img/ozonreportx-icon.png`
+(512 px), значок вкладки сайта — `img/favicon.png`.
 
 Проверка без своих данных: `OZONREPORTX_HOME=/tmp/ozon-test dist/OzonReportX.app/Contents/MacOS/OzonReportX`;
 скрипт — тем же файлом с путём `…/Contents/Frameworks/scripts/<скрипт>.py`.

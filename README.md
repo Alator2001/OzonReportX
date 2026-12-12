@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="img/ozonreportx-mark.svg" width="72" alt="OzonReportX">
+<img src="img/ozonreportx-icon.png" width="112" alt="OzonReportX">
 
 # OzonReportX
 

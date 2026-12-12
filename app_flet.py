@@ -1692,7 +1692,8 @@ def main(page: ft.Page) -> None:
     status_title_dark = {PRIMARY: "#70D4BC", ACCENT: "#E0A15F", DANGER: "#FF9C8F", MUTED: "#A1A1A6"}
     status_tone = {"value": PRIMARY}
 
-    def set_status(title: str, detail: str = "", color: str | None = None, busy: bool = False, cancellable: bool = True) -> None:
+    def set_status(title: str, detail: str = "", color: str | None = None, busy: bool = False, cancellable: bool = True,
+                   restyle_only: bool = False) -> None:
         tone = color or PRIMARY
         status_tone["value"] = tone
         state.value = title
@@ -1715,7 +1716,8 @@ def main(page: ft.Page) -> None:
             status_shell.bgcolor = "#1F252A" if current_dark["value"] else "#FBFCFF"
             status_shell.border = ft.Border.all(1, "#353D42" if current_dark["value"] else "#E1E5EE")
         spin.visible = busy
-        status_shell.visible = True
+        if not restyle_only:  # перекраска при смене темы не должна снова показывать спрятанную плашку
+            status_shell.visible = True
         status_shell.tooltip = f"{title}. {detail_text}" if sidebar_collapsed["value"] and detail_text else (title if sidebar_collapsed["value"] else None)
         cancel_button.visible = (busy and cancellable) or active_proc["proc"] is not None
         cancel_row.visible = cancel_button.visible
@@ -8910,7 +8912,8 @@ def main(page: ft.Page) -> None:
         render_limit_panel(push_update=False)
         render_stock_view(push_update=False)
         style_store_tabs()
-        set_status(state.value, status_detail.value, status_tone["value"], busy=spin.visible, cancellable=cancel_button.visible)
+        set_status(state.value, status_detail.value, status_tone["value"], busy=spin.visible, cancellable=cancel_button.visible,
+                   restyle_only=True)
         page.update()
 
     def toggle_theme(_e=None) -> None:
@@ -8958,7 +8961,8 @@ def main(page: ft.Page) -> None:
         status_shell.padding = ft.Padding.symmetric(horizontal=8 if collapsed else 14, vertical=10)
         style_store_tabs()
         ai_apply_chat_theme()
-        set_status(state.value, status_detail.value, status_tone["value"], busy=spin.visible, cancellable=cancel_button.visible)
+        set_status(state.value, status_detail.value, status_tone["value"], busy=spin.visible, cancellable=cancel_button.visible,
+                   restyle_only=True)
 
     def toggle_sidebar(_e=None) -> None:
         sidebar_collapsed["value"] = not sidebar_collapsed["value"]
@@ -8986,10 +8990,7 @@ def main(page: ft.Page) -> None:
     top_brand_title = ft.Text("OzonReportX", size=15, weight=ft.FontWeight.W_800, color=TEXT)
     top_brand = ft.Row(
         [
-            ft.Container(
-                content=ft.Image(src=str((CODE_ROOT / "img" / "ozonreportx-mark.svg").resolve()), width=20, height=20),
-                width=32, height=32, bgcolor="#0D6B5B", border_radius=10, alignment=ft.Alignment(0, 0),
-            ),
+            ft.Image(src=str((CODE_ROOT / "img" / "ozonreportx-icon.png").resolve()), width=34, height=34),
             top_brand_title,
         ],
         spacing=10, expand=True, vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -9025,18 +9026,7 @@ def main(page: ft.Page) -> None:
             [
                 ft.Row(
                     [
-                        ft.Container(
-                            content=ft.Image(
-                                src=str((CODE_ROOT / "img" / "ozonreportx-mark.svg").resolve()),
-                                width=42,
-                                height=42,
-                            ),
-                            width=64,
-                            height=64,
-                            bgcolor="#0D6B5B",
-                            border_radius=22,
-                            alignment=ft.Alignment(0, 0),
-                        ),
+                        ft.Image(src=str((CODE_ROOT / "img" / "ozonreportx-icon.png").resolve()), width=84, height=84),
                     ],
                     alignment=ft.MainAxisAlignment.CENTER,
                 ),

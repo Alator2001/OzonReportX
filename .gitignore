@@ -61,3 +61,6 @@ search_settings.json
 /dist/
 *.spec
 /packaging/demo/data/
+
+# Локальные настройки Claude Code (просмотр сайта и т.п.)
+/.claude/
