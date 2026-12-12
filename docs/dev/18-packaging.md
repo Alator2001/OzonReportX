@@ -56,7 +56,7 @@ python в сборке нет, поэтому команда — `[сборка,
 
 ```bash
 .venv/bin/pip install -r config/requirements-build.txt
-.venv/bin/python packaging/build.py            # версия — из README.md, или --version 3.4.0
+.venv/bin/python packaging/build.py            # версия — из version.txt, или --version 3.4.0
 ```
 
 Результат — `dist/OzonReportX-<версия>-macOS-<arm64|x86_64>.zip` или `dist/OzonReportX-<версия>-Windows.zip`

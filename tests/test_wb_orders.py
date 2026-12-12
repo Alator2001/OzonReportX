@@ -124,7 +124,7 @@ class StatusSnapshotTests(unittest.TestCase):
         with patch.object(dashboard.ft, "Button") as button, patch.object(dashboard.ft, "Row"), \
                 patch.object(dashboard.ft, "Column"), patch.object(dashboard.ft, "ProgressRing"):
             board.extra_sections()
-        self.assertEqual(button.call_count, 1)                                    # осталась только у приёмки и воронки
+        self.assertEqual(button.call_count, 0)        # своих кнопок у блоков нет: всё грузит «Обновить» вверху
 
     def test_dashboard_without_snapshot_asks_to_refresh(self):
         board = self.dashboard()

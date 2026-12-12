@@ -48,7 +48,8 @@ HELP = {
     "WB Баланс": "Баланс продавца на WB на момент сверки и сколько из него можно вывести сейчас.",
     "WB Статусы": "Лента заказов и отчёт о возвратах WB за последние 31 день, не привязаны к выбранному месяцу. "
                   "Загружаются вместе с отчётом кнопкой «Обновить» вверху.",
-    "WB Приёмка": "Отдельные отчёты WB за выбранный месяц. Хранение грузится кусками по 8 дней — это может занять несколько минут.",
+    "WB Приёмка": "Отдельные отчёты WB за выбранный месяц, загружаются вместе с отчётом кнопкой «Обновить» вверху. "
+                  "Хранение грузится кусками по 8 дней — это может занять несколько минут.",
 }
 
 
@@ -71,7 +72,7 @@ class WbDashboard:
         self.cancel_event = threading.Event()
         self.orders = SimpleNamespace(summary=None, returns=None, by_srid={}, text="")
         self.details = SimpleNamespace(busy=False, cancel=threading.Event(), period=None, acceptance=None,
-                                       storage=None, funnel=None, text="Ещё не загружены за этот месяц.")
+                                       storage=None, funnel=None, text="Ещё не загружены: нажмите «Обновить» вверху.")
 
     # ── данные ───────────────────────────────────────────────────────────
 
@@ -255,6 +256,12 @@ class WbDashboard:
             sync("Формирую Excel-отчёт WB…")
             await asyncio.to_thread(self._export, data)
             await asyncio.to_thread(wb_monthly_report.refresh_saved, self.root)
+            # Одна кнопка «Обновить» грузит всё: приёмку, хранение и воронку тоже (раньше у них была своя кнопка).
+            # Их сбой не отменяет уже сохранённый отчёт — текст ошибки останется в блоке.
+            if self.period == (year, month) and not self.cancel_event.is_set():
+                sync("Загружаю приёмку, хранение и воронку продаж…")
+                self.data = data
+                await self.load_details()
             self.write_log(f"Загрузка завершена: {len(data['reports'])} отчётов, {len(data['details'])} строк.")
             self.toast(f"Отчёт WB за {self.title(year, month).lower()} обновлён.")
         except Exception as exc:
@@ -465,12 +472,9 @@ class WbDashboard:
                             ("Заказы", ui.number(f["orders"]), f"{f['cart_to_order_pct']}% из корзины", None, None),
                             ("Выкупы", ui.number(f["buyouts"]), f"{f['buyout_pct']}%", None, None)]
 
-        def block(title, caption, help_key, state, rows, on_click=None):
-            head_controls = [ui.dtext(state.text, 13, pal["muted"], expand=True)]
-            if on_click:
-                head_controls += [ft.ProgressRing(width=18, height=18, stroke_width=2.2, visible=state.busy),
-                                  ft.Button("Обновить", icon=ft.Icons.REFRESH, bgcolor=ui.primary, color="white",
-                                            disabled=state.busy or self.busy, on_click=on_click)]
+        def block(title, caption, help_key, state, rows):
+            head_controls = [ui.dtext(state.text, 13, pal["muted"], expand=True),
+                             ft.ProgressRing(width=18, height=18, stroke_width=2.2, visible=bool(getattr(state, "busy", False)))]
             head = ft.Row(head_controls, vertical_alignment=ft.CrossAxisAlignment.CENTER)
             body = [head] + ([ui.dash_list("", rows, len(rows), col={"xs": 12})] if rows else [])
             panel = ui.dpanel(ft.Column(body, spacing=10))
@@ -479,4 +483,4 @@ class WbDashboard:
 
         return (block("Статусы заказов и возвраты", "Снимок WB за последние 31 день", "WB Статусы", orders, status_rows)
                 + block("Приёмка, хранение и воронка продаж", "Отдельные отчёты WB за выбранный месяц", "WB Приёмка",
-                        details, detail_rows, lambda _e: self.page.run_task(self.load_details)))
+                        details, detail_rows))

@@ -31,10 +31,11 @@ EXCLUDE = ["playwright", "tkinter", "pytest"]
 
 
 def read_version() -> str:
-    match = re.search(r"Версия \*\*([0-9.]+)\*\*", (ROOT / "README.md").read_text(encoding="utf-8"))
-    if not match:
-        raise SystemExit("Не нашёл версию в README.md — передайте --version")
-    return match.group(1)
+    # version.txt — единый источник номера версии (его же читает проверка обновлений); в README версии больше нет.
+    version = (ROOT / "version.txt").read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", version):
+        raise SystemExit(f"Некорректная версия в version.txt: {version!r} — передайте --version")
+    return version
 
 
 def pack(version: str) -> Path:
@@ -84,7 +85,7 @@ def pack(version: str) -> Path:
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # консоль Windows бывает в cp1252
     parser = argparse.ArgumentParser(description="Сборка OzonReportX для текущей ОС.")
-    parser.add_argument("--version", default=None, help="Номер версии; по умолчанию — из README.md")
+    parser.add_argument("--version", default=None, help="Номер версии; по умолчанию — из version.txt")
     args = parser.parse_args()
     archive = pack(args.version or read_version())
     size_mb = archive.stat().st_size / 1024 / 1024

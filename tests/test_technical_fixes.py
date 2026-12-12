@@ -355,7 +355,8 @@ class OfflineTests(unittest.TestCase):
             "dashboard_chart_state": {"built": False}, "refresh_files": Mock(), "page": page,
             "PRICING_SYNC_TITLE": "Текущие цены и акции",
             "DASHBOARD_REFRESH_TITLE": "Обновление бизнес-сводки",
-            "ABC_JOB_TITLE": "ABC/XYZ", "WB_SUPPLY_TITLE": "План запасов WB"}
+            "ABC_JOB_TITLE": "ABC/XYZ", "WB_SUPPLY_TITLE": "План запасов WB",
+            "UPDATE_CHECK_TITLE": "Проверка обновлений"}
         finish = ui_function("finish", namespace)
         finish("report", 1, "failed")
         self.assertFalse(lock.locked())

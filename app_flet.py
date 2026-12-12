@@ -162,9 +162,22 @@ COSTS_MAIN_COLUMN_EXPANDS = {
 # Колонка только для отображения: берётся с листа «Акции», в «Основной» не пишется.
 PRICING_BOOST_COLUMN = "Бустинг в акциях"
 COSTS_TABLE_COLUMNS = [*COSTS_MAIN_COLUMNS, PRICING_BOOST_COLUMN]
+# Короткие заголовки таблицы «Товары»: полные названия колонок costs.xlsx не помещаются и рвутся посреди слова.
+# Полное название — в подсказке к заголовку.
+COSTS_HEADER_LABELS = {
+    "Себестоимость": "Себестоим.",
+    "Минимальная цена продажи": "Мин. цена",
+    "Желательная цена продажи": "Желательная",
+    "Текущая цена на Ozon": "Цена на Ozon",
+    "Цена с учётом акций и скидок": "Цена в акции",
+    "Текущая ожидаемая рентабельность": "Рентабельность",
+    "Ожидаемая чистая прибыль": "Прибыль с шт.",
+    PRICING_BOOST_COLUMN: "Бустинг",
+}
 COSTS_ACTIONS_SHEET = "Акции"
 # Название задачи синхронизации цен: по нему таблица показывает загрузку и блокируется.
 PRICING_SYNC_TITLE = "Текущие цены и акции"
+UPDATE_CHECK_TITLE = "Проверка обновлений"
 DASHBOARD_REFRESH_TITLE = "Обновление бизнес-сводки"
 ABC_JOB_TITLE = "ABC/XYZ"
 WB_SUPPLY_TITLE = "План запасов WB"
@@ -494,6 +507,22 @@ def _build_costs_cell(column: str, cell_payload: dict[str, object] | None, dark:
             data="preserve_excel_text" if (fill_color or font_color) else None,
         ),
     )
+
+
+def _promo_price_matches(column: str, row: dict[str, dict[str, object]]) -> bool:
+    """«Цена в акции» совпадает с ценой на Ozon — обычный случай; такую цену показываем приглушённо, чтобы выделялись отличия."""
+    if column != "Цена с учётом акций и скидок":
+        return False
+    promo = as_float((row.get(column) or {}).get("value"))
+    current = as_float((row.get("Текущая цена на Ozon") or {}).get("value"))
+    return promo is not None and current is not None and round(promo) == round(current)
+
+
+def _same_as_ozon_price_cell(expand: int, value=None, dark: bool = False) -> ft.Control:
+    return ft.Container(expand=expand, padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                        tooltip="Совпадает с ценой на Ozon — товар сейчас без скидки акции",
+                        content=ft.Text(_format_costs_preview_value("Цена с учётом акций и скидок", value), size=12,
+                                        color="#8E959B" if dark else "#9A9AA0", selectable=True))
 
 
 def _pricing_conditional_fill(
@@ -1431,10 +1460,10 @@ def main(page: ft.Page) -> None:
     log_state = {"lines": log_store.lines}
     dashboard_freshness = ft.Text("—", size=13, color=MUTED)
     dashboard_chart = ft.Image(src="", visible=False, border_radius=18)
-    dashboard_chart_note = ft.Text("Выберите метрику и период, затем постройте график.", size=11, color=MUTED, visible=False)
+    dashboard_chart_note = ft.Text("Выберите период — график построится сразу.", size=11, color=MUTED, visible=False)
     dashboard_chart_state_indicator = ft.Container(width=40, height=40, border_radius=14, alignment=ft.Alignment(0, 0))
     dashboard_chart_state_title = ft.Text("Постройте график", size=15, weight=ft.FontWeight.W_700, color=TEXT)
-    dashboard_chart_state_caption = ft.Text("Выберите метрику и период, затем постройте график.", size=12, color=MUTED)
+    dashboard_chart_state_caption = ft.Text("Выберите период — график построится сразу.", size=12, color=MUTED)
     dashboard_chart_state_card = ft.Container(
         padding=18,
         border_radius=22,
@@ -1495,7 +1524,7 @@ def main(page: ft.Page) -> None:
                               spacing=14, tight=True, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
         ),
     )
-    files_col = ft.Column(spacing=14)
+    files_col = ft.Column(spacing=14, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
     pricing_costs_status = ft.Text("Читаю лист «Основной»...", size=13, color=MUTED, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
     pricing_costs_status_shell = ft.Container(content=pricing_costs_status)
     pricing_stats_area = ft.Container()
@@ -1517,6 +1546,20 @@ def main(page: ft.Page) -> None:
     ai_phase_detail = ft.Text("Модель ожидает новый запрос.", size=12, color=MUTED)
     ai_trace = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, height=210)
     ai_messages = ft.ListView(spacing=18, auto_scroll=True, expand=True)
+    ai_quick_month_button = ft.TextButton("Как дела в магазине")
+    ai_quick_pressure_button = ft.TextButton("Что давит на прибыль")
+    ai_quick_brief_button = ft.TextButton("Что пополнить")
+    ai_quick_risk_button = ft.TextButton("Проблемные товары")
+    # Подсказка, если Ollama нет или модель не подходит: без неё «требуется настройка» ни о чём не говорит.
+    ai_setup_hint = ft.Container(
+        visible=False, width=560, padding=14, border_radius=16, bgcolor=semantic_surface("warning"),
+        content=ft.Column([
+            ft.Text("Как включить ассистента", size=13, weight=ft.FontWeight.W_700, color=TEXT),
+            ft.Text("1. Установите бесплатную программу Ollama: ollama.com/download\n"
+                    "2. В Терминале выполните: ollama pull qwen3.5:9b (или qwen3:4b — быстрее, если мало памяти)\n"
+                    "3. Нажмите «⋯» → «Проверить Ollama» вверху справа.", size=12, color=TEXT, selectable=True),
+        ], spacing=6, tight=True),
+    )
     ai_empty_state = ft.Container(
         alignment=ft.Alignment(0, 0),
         expand=True,
@@ -1536,6 +1579,9 @@ def main(page: ft.Page) -> None:
                         text_align=ft.TextAlign.CENTER,
                         width=560,
                     ),
+                    ft.Row([ai_quick_month_button, ai_quick_pressure_button, ai_quick_brief_button, ai_quick_risk_button],
+                           wrap=True, spacing=6, run_spacing=6, alignment=ft.MainAxisAlignment.CENTER, width=600),
+                    ai_setup_hint,
                 ],
                 spacing=10,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
@@ -1556,14 +1602,11 @@ def main(page: ft.Page) -> None:
     ai_send_button = ft.IconButton(icon=ft.Icons.ARROW_UPWARD_ROUNDED, tooltip="Отправить")
     ai_reset_button = ft.TextButton("Очистить контекст")
     ai_refresh_button = ft.TextButton("Проверить Ollama")
-    ai_tools_button = ft.PopupMenuButton(content=ft.Text("Инструменты", size=12, weight=ft.FontWeight.W_700, color=TEXT))
+    debug_button = ft.Button("Включить журнал отладки", on_click=lambda _e: ai_toggle_debug())
+    ai_tools_button = ft.PopupMenuButton(icon=ft.Icons.MORE_HORIZ, tooltip="Ещё")
     ai_new_chat_button = ft.TextButton("Новый диалог")
     ai_top_title = ft.Text("AI-ассистент", size=18, weight=ft.FontWeight.W_800, color=TEXT)
     ai_top_subtitle = ft.Text("Локальный анализ на Ollama", size=12, color=MUTED)
-    ai_quick_month_button = ft.TextButton("Как дела в магазине")
-    ai_quick_pressure_button = ft.TextButton("Что давит на прибыль")
-    ai_quick_brief_button = ft.TextButton("Что пополнить")
-    ai_quick_risk_button = ft.TextButton("Проблемные товары")
     ai_busy_label = ft.Text("Ассистент готов.", size=12, color=MUTED)
     ai_busy_ring = ft.ProgressRing(width=16, height=16, stroke_width=2.4, visible=False)
     ai_view: ft.Container | None = None
@@ -1672,11 +1715,20 @@ def main(page: ft.Page) -> None:
             status_shell.bgcolor = "#1F252A" if current_dark["value"] else "#FBFCFF"
             status_shell.border = ft.Border.all(1, "#353D42" if current_dark["value"] else "#E1E5EE")
         spin.visible = busy
+        status_shell.visible = True
         status_shell.tooltip = f"{title}. {detail_text}" if sidebar_collapsed["value"] and detail_text else (title if sidebar_collapsed["value"] else None)
         cancel_button.visible = (busy and cancellable) or active_proc["proc"] is not None
         cancel_row.visible = cancel_button.visible
         if status_ui_ready["value"] and page.controls:
             page.update(status_shell, status_indicator, state, status_detail, spin, cancel_row)
+
+    def hide_idle_status() -> None:
+        """Плашка внизу меню нужна для задач: пока ничего не идёт и ошибок нет, «Раздел открыт» только шумит."""
+        if spin.visible or active_proc["proc"] is not None or status_tone["value"] == DANGER:
+            return
+        status_shell.visible = False
+        if status_ui_ready["value"] and page.controls:
+            page.update(status_shell)
 
     def ai_surface_tokens() -> dict[str, str]:
         dark = current_dark["value"]
@@ -1879,12 +1931,7 @@ def main(page: ft.Page) -> None:
         ai_model_select.focused_border_color = PRIMARY
         ai_model_select.label_style = ft.TextStyle(color=tokens["muted"], size=11)
         ai_model_select.bgcolor = "transparent"
-        ai_tools_button.content = (
-            ft.Icon(ft.Icons.HANDYMAN_OUTLINED, size=20, color=tokens["text"])
-            if sidebar_collapsed["value"]
-            else ft.Text("Инструменты", size=12, weight=ft.FontWeight.W_700, color=tokens["text"])
-        )
-        ai_tools_button.tooltip = "Инструменты"
+        ai_tools_button.icon_color = tokens["text"]
         ai_tools_button.menu_bgcolor = "#22272B" if current_dark["value"] else "#FBFCFF"
         ai_top_title.color = tokens["text"]
         ai_top_subtitle.color = tokens["muted"]
@@ -1931,19 +1978,9 @@ def main(page: ft.Page) -> None:
                             control.color = tokens["muted"]
 
     def ai_refresh_tools_menu() -> None:
-        debug_label = "Debug режим ✓" if ai_state["debug_enabled"] else "Debug режим"
         menu_text_color = "#F5F5F7" if current_dark["value"] else "#1D1D1F"
+        debug_button.content = "Выключить журнал отладки" if ai_state["debug_enabled"] else "Включить журнал отладки"
         ai_tools_button.items = [
-            ft.PopupMenuItem(
-                content=ft.Row(
-                    [
-                        ft.Icon(ft.Icons.CHECK if ai_state["debug_enabled"] else ft.Icons.BUG_REPORT_OUTLINED, size=18, color=menu_text_color),
-                        ft.Text(debug_label, size=14, color=menu_text_color, weight=ft.FontWeight.W_600),
-                    ],
-                    spacing=12,
-                ),
-                on_click=lambda _e: ai_toggle_debug(),
-            ),
             ft.PopupMenuItem(
                 content=ft.Row(
                     [
@@ -1966,16 +2003,16 @@ def main(page: ft.Page) -> None:
             ),
         ]
         if status_ui_ready["value"] and page.controls:
-            page.update(ai_tools_button)
+            page.update(ai_tools_button, debug_button)
 
     def ai_toggle_debug() -> None:
         ai_state["debug_enabled"] = not ai_state["debug_enabled"]
         ai_refresh_tools_menu()
         if ai_state["debug_enabled"]:
-            append_log("[AI DEBUG] Debug режим включён.")
-            toast("Debug режим включён. Лог доступен по F2.")
+            append_log("[DEBUG] Журнал отладки включён.")
+            toast("Журнал отладки включён. Открыть — клавиша F2.")
         else:
-            toast("Debug режим выключен.")
+            toast("Журнал отладки выключен.")
 
     def ai_trace_row(title: str, detail: str) -> ft.Control:
         return ft.Container(
@@ -2097,9 +2134,18 @@ def main(page: ft.Page) -> None:
         ai_diag_title.value = "Локальная модель готова к работе" if ai_state["available"] else "Требуется внимание к AI-окружению"
         ai_diag_subtitle.value = ai_state["status_message"]
         ai_status_dot.bgcolor = "#4FB59E" if ai_state["available"] else DANGER
-        ai_status_label.value = "Статус: готово" if ai_state["available"] else "Статус: требуется настройка"
+        ai_status_label.value = "Готов к работе" if ai_state["available"] else "Нужна настройка"
+        # Одна строка состояния вместо «Ассистент готов» рядом со «Статус: требуется настройка».
+        if not ai_state["busy"]:
+            ai_busy_label.value = (f"Модель: {ai_state['selected_model']}" if ai_state["available"] and ai_state.get("selected_model")
+                                   else "" if ai_state["available"] else "Ассистент не настроен — см. подсказку выше")
+        ai_busy_label.tooltip = None if ai_state["available"] else ai_state["status_message"]
+        ai_setup_hint.visible = not ai_state["available"]
+        for button in (ai_quick_month_button, ai_quick_pressure_button, ai_quick_brief_button, ai_quick_risk_button):
+            button.disabled = not ai_state["available"]
         if push_update and status_ui_ready["value"] and page.controls:
-            page.update(ai_diag_title, ai_diag_subtitle, ai_status_dot, ai_status_label, ai_runtime_host, ai_runtime_model, ai_runtime_note, ai_model_select)
+            page.update(ai_diag_title, ai_diag_subtitle, ai_status_dot, ai_status_label, ai_runtime_host, ai_runtime_model, ai_runtime_note,
+                        ai_model_select, ai_busy_label, ai_empty_state)
 
     def ai_set_busy(busy: bool, detail: str) -> None:
         ai_state["busy"] = busy
@@ -2287,7 +2333,7 @@ def main(page: ft.Page) -> None:
         if current_dark["value"] and "apply_control_theme" in locals():
             apply_control_theme(dashboard_chart_panel, True)
 
-    set_dashboard_chart_feedback("empty", "Постройте график", "Выберите метрику и период, затем постройте график.")
+    set_dashboard_chart_feedback("empty", "Постройте график", "Выберите период — график построится сразу.")
 
     def infer_prompt_period(source_line: str) -> str | None:
         line = source_line or ""
@@ -2550,7 +2596,7 @@ def main(page: ft.Page) -> None:
 
     # ---------------------------------------------------------------- Бизнес-сводка
     dashboard_state: dict[str, object] = {"metrics": None, "promo": {}, "campaigns": [], "built_at": None, "period": "",
-                                          "store": "ozon"}
+                                          "store": "ozon", "promo_details": False}
     DASHBOARD_HELP = {
         "Выручка": "Общая выручка за период по месячному отчёту. Основной показатель оборота.",
         "Чистая прибыль": "Прибыль после вычета себестоимости, комиссий, логистики, маркетинга и прочих расходов.",
@@ -2574,6 +2620,12 @@ def main(page: ft.Page) -> None:
         "Выплачено": "Реальный перевод от Ozon за период — из отчёта о балансе (Финансы → Баланс), а не расчётная величина.",
         "Начислено Ozon": "Начисления Ozon за период по календарным дням (отчёт о балансе). Сравните с нашим расчётом — методика группировки разная, небольшое расхождение нормально.",
         "Ранний вывод": "Комиссия Ozon за досрочный вывод средств.",
+        "По отчёту": "Сумма начислений по заказам этого месяца из вашего отчёта (по датам отгрузки).",
+        "Разница с Ozon": "«Начислено Ozon» минус «По отчёту». Небольшая разница нормальна: Ozon группирует начисления по датам "
+                          "проводок, а отчёт — по заказам месяца. Большая — обычно из-за заказов, которые ещё ждут расчёта.",
+        "Баланс": "Сколько денег лежало на счёте продавца в Ozon в начале и в конце месяца (отчёт о балансе).",
+        "Окупаемость рекламы": "Реклама окупается, если на 100 ₽ продаж с рекламы она стоит меньше, чем магазин зарабатывает "
+                               "со 100 ₽ выручки до расходов на рекламу.",
         "Рекламный расход": "Расход по кампаниям с ненулевым расходом за период.",
         "Выручка с рекламы": "Выручка, атрибутированная рекламным кампаниям.",
         "ROAS": "Выручка с рекламы / рекламный расход.",
@@ -2644,7 +2696,7 @@ def main(page: ft.Page) -> None:
                 height=DASH_ROW_HEIGHT, data="preserve_excel_fill",
                 border=ft.Border.only(top=ft.BorderSide(1, pal["separator"])) if index else None,
                 tooltip=DASHBOARD_HELP.get(help_key or label),
-                content=ft.Row([dtext(label, 13, pal["muted"], expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                content=ft.Row([dtext(label, 13, pal["muted"], expand=True, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
                                 ft.Row(right, spacing=8, tight=True)],
                                vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ))
@@ -2657,7 +2709,13 @@ def main(page: ft.Page) -> None:
         )
 
     def dash_money(value) -> str:
-        return _format_currency(value)
+        """Деньги на сводке — в целых рублях: копейки в обзоре только мешают (точные суммы — в Excel)."""
+        number = as_float(value)
+        return _format_currency(round(number)) if number is not None else _format_currency(value)
+
+    def dash_percent(value) -> str:
+        number = as_float(value)
+        return f"{number:.1f}%".replace(".", ",").replace(",0%", "%") if number is not None else "—"
 
     def is_wb_store() -> bool:
         return active_store["value"] == "wb"
@@ -2700,7 +2758,7 @@ def main(page: ft.Page) -> None:
 
             def share(amount) -> str:
                 value = as_float(amount)
-                return _format_percent(abs(value) / revenue * 100) if value and revenue else ""
+                return dash_percent(abs(value) / revenue * 100) if value and revenue else ""
 
             cancelled = as_float(metrics.get("Количество отменённых заказов")) or 0
             returns = as_float(metrics.get("Количество возвращённых заказов")) or 0
@@ -2720,8 +2778,8 @@ def main(page: ft.Page) -> None:
                     ("Чистая прибыль", dash_money(profit), "", pal["good"] if profit >= 0 else pal["bad"], "Чистая прибыль"),
                 ]),
                 ("Расходы Ozon", [
-                    ("Комиссии", dash_money(metrics.get("Комиссии Ozon сумма")), _format_percent(metrics.get("Комиссии Ozon %")), None, "Комиссии Ozon"),
-                    ("Логистика", dash_money(metrics.get("Логистика сумма")), _format_percent(metrics.get("Логистика %")), None, "Логистика"),
+                    ("Комиссии", dash_money(metrics.get("Комиссии Ozon сумма")), dash_percent(metrics.get("Комиссии Ozon %")), None, "Комиссии Ozon"),
+                    ("Логистика", dash_money(metrics.get("Логистика сумма")), dash_percent(metrics.get("Логистика %")), None, "Логистика"),
                     ("Продвижение", dash_money(metrics.get("Продвижение Ozon")), share(metrics.get("Продвижение Ozon")), None, "Продвижение Ozon"),
                     ("Хранение FBO", dash_money(metrics.get("Расход хранения FBO")), share(metrics.get("Расход хранения FBO")), None, "Хранение FBO"),
                     ("Внешний маркетинг", dash_money(metrics.get("Внешний маркетинг")), share(metrics.get("Внешний маркетинг")), None, "Внешний маркетинг"),
@@ -2729,11 +2787,14 @@ def main(page: ft.Page) -> None:
                      share(metrics.get("Расходы Ozon вне заказов")), None, "Вне заказов"),
                 ]),
                 ("Выплаты Ozon", [
-                    ("Выплачено", dash_money(metrics.get("Выплачено Ozon за период (реальный перевод)")), "", None, "Выплачено"),
+                    # Ozon отдаёт выплату со знаком минус (деньги ушли со счёта продавца), а «-231 400 ₽» читается как долг.
+                    ("Перевёл вам Ozon", dash_money(abs(as_float(metrics.get("Выплачено Ozon за период (реальный перевод)")) or 0.0))
+                     if metrics.get("Выплачено Ozon за период (реальный перевод)") is not None else "—", "", None, "Выплачено"),
                     ("Начислено Ozon", dash_money(metrics.get("Начислено Ozon за период (по балансу, календарные дни)")), "", None, "Начислено Ozon"),
-                    ("Наш расчёт", dash_money(metrics.get("Сумма начисления по нашему расчёту (по датам отгрузки)")), "", None, "Начислено Ozon"),
-                    ("Расхождение", dash_money(gap), "", pal["warn"] if gap and abs(gap) >= 1 else None, "Начислено Ozon"),
-                    ("Баланс: начало → конец", f"{dash_money(metrics.get('Входящий баланс на начало периода'))} → {dash_money(metrics.get('Исходящий баланс на конец периода'))}", "", None, "Выплачено"),
+                    ("По отчёту", dash_money(metrics.get("Сумма начисления по нашему расчёту (по датам отгрузки)")), "", None, "По отчёту"),
+                    ("Разница с Ozon", dash_money(gap), "", pal["warn"] if gap and abs(gap) >= 1 else None, "Разница с Ozon"),
+                    ("Баланс на начало", dash_money(metrics.get("Входящий баланс на начало периода")), "", None, "Баланс"),
+                    ("Баланс на конец", dash_money(metrics.get("Исходящий баланс на конец периода")), "", None, "Баланс"),
                 ]),
             ]
             rows_total = max(len(rows) for _title, rows in groups)
@@ -2741,7 +2802,7 @@ def main(page: ft.Page) -> None:
                 dash_stats_panel([
                     dash_stat("Выручка", dash_money(revenue), f"{_format_number(orders)} заказов"),
                     dash_stat("Чистая прибыль", dash_money(profit), "после всех расходов", pal["good"] if profit >= 0 else pal["bad"]),
-                    dash_stat("Маржа", _format_percent(margin), "чистая прибыль / выручка", margin_color),
+                    dash_stat("Маржа", dash_percent(margin), "чистая прибыль / выручка", margin_color),
                     dash_stat("Средний чек", dash_money(metrics.get("Средний чек")), "выручка / заказы"),
                 ]),
                 ft.ResponsiveRow([dash_list(title, rows, rows_total) for title, rows in groups], spacing=16, run_spacing=16),
@@ -2755,28 +2816,24 @@ def main(page: ft.Page) -> None:
         summary = dashboard_state["promo"] or {}
         campaigns = list(dashboard_state["campaigns"] or [])
         if not campaigns:
-            return [dash_section_title("Продвижение"),
+            return [dash_section_title("Реклама"),
                     dpanel(dtext("В отчёте нет рекламных кампаний с расходом за этот месяц.", 13, pal["muted"]))]
-        roas = as_float(summary.get("roas")) or 0.0
         drr = as_float(summary.get("drr"))
-        roas_color = pal["good"] if roas >= 5 else pal["warn"] if roas >= 3 else pal["bad"]
-        drr_color = None if drr is None else pal["good"] if drr <= 20 else pal["warn"] if drr <= 35 else pal["bad"]
-        roas_text = f"{roas:.2f}×".replace(".", ",")
         total_revenue = as_float((dashboard_state["metrics"] or {}).get("Общая выручка")) or 0.0
         ad_revenue = as_float(summary.get("revenue")) or 0.0
         funnel = [
             ("Показы", _format_number(summary.get("impressions")), "", None, None),
-            ("Клики", _format_number(summary.get("clicks")), f"CTR {_format_percent(summary.get('ctr'))}", None, "CTR"),
-            ("Заказы", _format_number(summary.get("orders")), f"CR {_format_percent(summary.get('cr'))}", None, "CR"),
+            ("Клики", _format_number(summary.get("clicks")), f"кликнули {dash_percent(summary.get('ctr'))}", None, "CTR"),
+            ("Заказы", _format_number(summary.get("orders")), f"купили {dash_percent(summary.get('cr'))}", None, "CR"),
         ]
         costs = [
-            ("Клик", dash_money(summary.get("cpc")), "CPC", None, "CPC"),
-            ("Заказ", dash_money(summary.get("cpa")), "CPA", None, "CPA"),
-            ("1000 показов", dash_money(summary.get("cpm")), "CPM", None, "CPM"),
+            ("Цена клика", dash_money(summary.get("cpc")), "", None, "CPC"),
+            ("Цена заказа", dash_money(summary.get("cpa")), "", None, "CPA"),
+            ("1000 показов", dash_money(summary.get("cpm")), "", None, "CPM"),
         ]
         outcome = [
-            ("Средний чек", dash_money(summary.get("avg_order_value")), "", None, "Средний чек"),
-            ("Доля в общей выручке", _format_percent(ad_revenue / total_revenue * 100) if total_revenue else "—", "", None, None),
+            ("Средний заказ с рекламы", dash_money(summary.get("avg_order_value")), "", None, None),
+            ("Доля в общей выручке", dash_percent(ad_revenue / total_revenue * 100) if total_revenue else "—", "", None, None),
             ("Кампаний с расходом", _format_number(summary.get("campaigns_count")), "", None, None),
         ]
         best_roas = max(campaigns, key=lambda item: item.get("__roas") or 0.0)
@@ -2789,7 +2846,8 @@ def main(page: ft.Page) -> None:
             return ft.Container(expand=weight, alignment=ft.Alignment(1 if right else -1, 0), content=content)
 
         table: list[ft.Control] = [ft.Row(
-            [cell(dtext(name, 12, pal["muted"], ft.FontWeight.W_600), weight, index >= 2) for index, (name, weight) in enumerate(columns)],
+            [cell(ft.Container(tooltip=DASHBOARD_HELP.get(name), content=dtext(name, 12, pal["muted"], ft.FontWeight.W_600)),
+                  weight, index >= 2) for index, (name, weight) in enumerate(columns)],
             spacing=12,
         )]
         for campaign in sorted(campaigns, key=lambda item: -(item.get("__spend") or 0.0)):
@@ -2814,40 +2872,70 @@ def main(page: ft.Page) -> None:
                     cell(dtext(dash_money(campaign.get("__spend")), 13), 2, True),
                     cell(dtext(dash_money(campaign.get("__revenue")), 13), 2, True),
                     cell(dtext(f"{(campaign.get('__roas') or 0.0):.2f}×".replace(".", ","), 13), 1, True),
-                    cell(dtext(_format_percent(campaign.get("__drr")), 13), 1, True),
+                    cell(dtext(dash_percent(campaign.get("__drr")), 13), 1, True),
                     cell(dtext(_format_number(campaign.get("__orders")), 13), 1, True),
                     cell(dtext(dash_money(campaign.get("__cpa")) if campaign.get("__cpa") is not None else "—", 13), 2, True),
                 ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ))
-        return [
-            dash_section_title("Продвижение", "Кампании с фактическим расходом за месяц"),
+        # Окупаемость простыми словами: реклама окупается, если на 100 ₽ своих продаж она стоит меньше, чем магазин
+        # зарабатывает со 100 ₽ выручки до расходов на рекламу (чистая прибыль + реклама) / выручка.
+        metrics = dashboard_state["metrics"] or {}
+        spend = as_float(summary.get("spend")) or 0.0
+        before_ads = None
+        if total_revenue:
+            promotion = abs(as_float(metrics.get("Продвижение Ozon")) or 0.0)
+            before_ads = ((as_float(metrics.get("Чистая прибыль")) or 0.0) + promotion) / total_revenue * 100
+        if drr is None or before_ads is None:
+            verdict, verdict_color, verdict_note = "—", pal["muted"], "нет данных для оценки"
+        else:
+            pays = drr < before_ads
+            verdict = "Окупается" if pays else "Не окупается"
+            verdict_color = pal["good"] if pays else pal["bad"]
+            verdict_note = (f"реклама {dash_percent(drr)[:-1]} ₽ на 100 ₽ продаж, "
+                            f"магазин зарабатывает {dash_percent(before_ads)[:-1]} ₽")
+        details = bool(dashboard_state.get("promo_details"))
+
+        def toggle_details(_e=None) -> None:
+            dashboard_state["promo_details"] = not dashboard_state.get("promo_details")
+            render_dashboard()
+
+        header = ft.Row([
+            ft.Container(expand=True, content=dash_section_title("Реклама", "Кампании с расходом за месяц")),
+            ft.TextButton("Скрыть подробности" if details else "Подробнее", on_click=toggle_details,
+                          icon=ft.Icons.EXPAND_LESS if details else ft.Icons.EXPAND_MORE),
+        ], vertical_alignment=ft.CrossAxisAlignment.END)
+        result: list[ft.Control] = [
+            header,
             dash_stats_panel([
-                dash_stat("Рекламный расход", dash_money(summary.get("spend")), f"{_format_number(summary.get('campaigns_count'))} кампаний"),
-                dash_stat("Выручка с рекламы", dash_money(summary.get("revenue")), f"{_format_number(summary.get('orders'))} заказов"),
-                dash_stat("ROAS", roas_text, "выручка / расход", roas_color),
-                dash_stat("ДРР", _format_percent(drr), "доля рекламы в выручке", drr_color),
+                dash_stat("Потратили на рекламу", dash_money(spend), f"{_format_number(summary.get('campaigns_count'))} кампаний"),
+                dash_stat("Реклама принесла", dash_money(summary.get("revenue")), f"{_format_number(summary.get('orders'))} заказов"),
+                ft.Container(col={"xs": 12, "md": 6}, padding=ft.Padding.symmetric(vertical=4, horizontal=4),
+                             tooltip=DASHBOARD_HELP["Окупаемость рекламы"],
+                             content=ft.Column([dtext("Окупаемость", 13, pal["muted"], ft.FontWeight.W_600),
+                                                dtext(verdict, 30, verdict_color, ft.FontWeight.W_700),
+                                                dtext(verdict_note, 12, pal["muted"], max_lines=2)], spacing=2)),
             ]),
-            ft.ResponsiveRow([
-                dash_list("Воронка", funnel, 3, col={"xs": 12, "md": 4}),
-                dash_list("Стоимость", costs, 3, col={"xs": 12, "md": 4}),
-                dash_list("Итог рекламы", outcome, 3, col={"xs": 12, "md": 4}),
-            ], spacing=16, run_spacing=16),
-            dpanel(ft.Column([dtext("Кампании", 15, weight=ft.FontWeight.W_700), ft.Column(table, spacing=0)], spacing=10),
-                   padding=ft.Padding.only(left=20, right=20, top=16, bottom=8)),
         ]
+        if details:
+            result += [
+                ft.ResponsiveRow([
+                    dash_list("Воронка", funnel, 3, col={"xs": 12, "md": 4}),
+                    dash_list("Стоимость", costs, 3, col={"xs": 12, "md": 4}),
+                    dash_list("Итог рекламы", outcome, 3, col={"xs": 12, "md": 4}),
+                ], spacing=16, run_spacing=16),
+                dpanel(ft.Column([dtext("Кампании", 15, weight=ft.FontWeight.W_700), ft.Column(table, spacing=0)], spacing=10),
+                       padding=ft.Padding.only(left=20, right=20, top=16, bottom=8)),
+            ]
+        return result
 
     def refresh_dashboard(push_update: bool = True) -> None:
         selected_month = int(dashboard_m.value or today.month)
         selected_year = int(dashboard_y.value or today.year)
         if is_wb_store():
             wb_dash.load(selected_year, selected_month)
-            period_title = f"{MONTHS[selected_month - 1]} {selected_year}"
-            set_status("Данные загружены" if wb_dash.data else "Нет отчёта", f"Wildberries · {period_title}",
-                       PRIMARY if wb_dash.data else DANGER, busy=False)
             render_dashboard(push_update)
             return
         report_path = report_path_for_period(selected_month, selected_year)
-        set_status("Чтение отчёта", f"{report_path.name}", ACCENT, busy=True)
         try:
             metrics, built_at = read_business_metrics(report_path)
             promotion_summary, promotion_campaigns = read_campaign_metrics(report_path)
@@ -2858,10 +2946,6 @@ def main(page: ft.Page) -> None:
         period_title = f"{MONTHS[selected_month - 1]} {selected_year}"
         dashboard_state.update(metrics=metrics or None, promo=promotion_summary or {}, campaigns=promotion_campaigns or [],
                                built_at=built_at, period=period_title)
-        if metrics:
-            set_status("Данные загружены", period_title, PRIMARY, busy=False)
-        else:
-            set_status("Нет отчёта", period_title, DANGER, busy=False)
         render_dashboard(push_update)
         if push_update and page.controls:
             page.update(dashboard_chart_panel)
@@ -2971,12 +3055,12 @@ def main(page: ft.Page) -> None:
         except Exception as exc:
             ui_queue.put(("finish", title, 1, f"Не удалось запустить задачу: {exc}"))
 
-    def build_dashboard_chart(_e=None) -> None:
+    def build_dashboard_chart(_e=None, generate_missing: bool = True) -> None:
         chart_error = valid_dashboard_chart_period()
         if chart_error:
             toast(chart_error, True)
             return
-        missing_periods = get_missing_chart_reports()
+        missing_periods = get_missing_chart_reports() if generate_missing else []
         if missing_periods:
             build_missing_chart_reports(missing_periods, "build")
             return
@@ -3033,7 +3117,6 @@ def main(page: ft.Page) -> None:
             return
         report_path = report_path_for_period(selected_month, selected_year)
         set_log(f"Открываем отчёт за {MONTHS[selected_month - 1]} {selected_year}: {report_path.name}")
-        set_status("Открытие периода", f"{MONTHS[selected_month - 1]} {selected_year}", ACCENT, busy=True)
         refresh_dashboard()
         if not report_path.exists():
             set_log(f"Нет данных за {MONTHS[selected_month - 1]} {selected_year}. Нажмите «Сформировать отчёт» для получения данных.")
@@ -3093,7 +3176,7 @@ def main(page: ft.Page) -> None:
                         ft.Row(
                             [
                                 ft.Text(p.name, expand=True),
-                                ft.Text(datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M"), color=MUTED),
+                                ft.Text(datetime.fromtimestamp(p.stat().st_mtime).strftime("%d.%m.%Y в %H:%M"), color=MUTED),
                                 ft.IconButton(ft.Icons.OPEN_IN_NEW, on_click=lambda _e, x=p: reveal_path(x, x.name)),
                             ],
                             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -3515,8 +3598,10 @@ def main(page: ft.Page) -> None:
             header = ft.Container(
                 padding=ft.Padding.only(left=8, right=8, bottom=8),
                 content=ft.Row(
-                    [ft.Text(column, expand=COSTS_MAIN_COLUMN_EXPANDS[column], size=11, weight=ft.FontWeight.W_600, color=pal["muted"],
-                             max_lines=2, overflow=ft.TextOverflow.ELLIPSIS) for column in COSTS_TABLE_COLUMNS],
+                    [ft.Container(expand=COSTS_MAIN_COLUMN_EXPANDS[column], tooltip=column,
+                                  content=ft.Text(COSTS_HEADER_LABELS.get(column, column), size=11, weight=ft.FontWeight.W_600,
+                                                  color=pal["muted"], max_lines=2, overflow=ft.TextOverflow.ELLIPSIS))
+                     for column in COSTS_TABLE_COLUMNS],
                     spacing=12,
                     vertical_alignment=ft.CrossAxisAlignment.END,
                 ),
@@ -3533,6 +3618,8 @@ def main(page: ft.Page) -> None:
                             [
                                 build_costs_edit_field(row_number, column, row.get(column), dark, COSTS_MAIN_COLUMN_EXPANDS[column])
                                 if column in EDITABLE_COSTS_COLUMNS and row_number >= 2
+                                else _same_as_ozon_price_cell(COSTS_MAIN_COLUMN_EXPANDS[column], (row.get(column) or {}).get("value"), dark)
+                                if _promo_price_matches(column, row)
                                 else _build_costs_cell(column, row.get(column), dark, COSTS_MAIN_COLUMN_EXPANDS[column])
                                 for column in COSTS_TABLE_COLUMNS
                             ],
@@ -3645,6 +3732,8 @@ def main(page: ft.Page) -> None:
             set_pricing_sync(False)
         if title == DASHBOARD_REFRESH_TITLE:
             set_dashboard_sync(False)
+        if title == UPDATE_CHECK_TITLE:
+            update_install_button.visible = code == 0 and "Доступно обновление" in (output or "")
         try:
             refresh_dashboard()
             refresh_pricing_costs_preview()
@@ -3971,20 +4060,20 @@ def main(page: ft.Page) -> None:
             if item.get("recommended_action") == "approve" and item.get("approve_payload") is not None
         ]
         attention_items = [item for item in items if item not in auto_ready_items]
+        # Сколько всего новых — уже в плашке рядом с заголовком; здесь только как они разделились.
         discount_overview_row.controls = [
-            fact_chip("Новых", str(total), tone=semantic_surface("neutral_alt", dark=dark), col=4, variant="secondary"),
             fact_chip(
-                "Можно авто",
+                "Можно одобрить автоматически",
                 str(len(auto_ready_items)),
                 tone=semantic_surface("positive", dark=dark) if auto_ready_items else semantic_surface("neutral_alt", dark=dark),
-                col=4,
+                col=6,
                 variant="secondary",
             ),
             fact_chip(
-                "Требуют внимания",
+                "Нужно ваше решение",
                 str(len(attention_items)),
                 tone=semantic_surface("warning", dark=dark) if attention_items else semantic_surface("neutral_alt", dark=dark),
-                col=4,
+                col=6,
                 variant="secondary",
             ),
         ]
@@ -4076,7 +4165,7 @@ def main(page: ft.Page) -> None:
                                 content=ft.Column(
                                     [
                                         ft.Text(_format_currency(item.get("min_price")), size=12, color=row_tokens["title_color"], weight=ft.FontWeight.W_600),
-                                        ft.Text("Порог Ozon", size=10, color=row_tokens["detail_color"]),
+                                        ft.Text("ваша минимальная", size=10, color=row_tokens["detail_color"]),
                                     ],
                                     spacing=3,
                                     tight=True,
@@ -4301,7 +4390,7 @@ def main(page: ft.Page) -> None:
     def handle_keyboard(e: ft.KeyboardEvent) -> None:
         if e.key == "F2":
             if not ai_state["debug_enabled"]:
-                toast("Включите Debug режим через «Инструменты», чтобы открыть лог.", True)
+                toast("Включите журнал отладки в «Настройках», чтобы открыть его по F2.", True)
                 return
             if log_dialog.open:
                 close_log_dialog()
@@ -4553,6 +4642,72 @@ def main(page: ft.Page) -> None:
         run_spacing=12,
     )
 
+    # «Динамика»: вместо пяти выпадающих списков — метрика и период кнопками, график строится сразу.
+    # Свой период (прежние списки) — по кнопке «Свой период».
+    chart_ui = {"metric": "profit", "preset": None, "custom": False}
+    chart_metric_row = ft.Row(spacing=8, wrap=True)
+    chart_period_row = ft.Row(spacing=8, wrap=True)
+    chart_custom_row = ft.Row(spacing=10, run_spacing=10, wrap=True, visible=False,
+                              vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+    def chart_chip(label: str, selected: bool, on_click) -> ft.Control:
+        pal = dash_pal()
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=14, vertical=8), border_radius=999, ink=True, data="preserve_excel_fill",
+            bgcolor=semantic_surface("positive", dark=pal["dark"]) if selected else None,
+            border=ft.Border.all(2 if selected else 1, PRIMARY if selected else pal["border"]),
+            on_click=on_click, content=dtext(label, 12, weight=ft.FontWeight.W_700))
+
+    def chart_set_preset(preset: str) -> None:
+        end_month, end_year = prev.month, prev.year
+        if preset == "all":
+            start_month, start_year = 1, int(min(years))
+        else:
+            back = (6 if preset == "6" else 12) - 1
+            index = end_year * 12 + end_month - 1 - back
+            start_month, start_year = index % 12 + 1, index // 12
+        dashboard_chart_from_m.value, dashboard_chart_from_y.value = str(start_month), str(start_year)
+        dashboard_chart_to_m.value, dashboard_chart_to_y.value = str(end_month), str(end_year)
+        chart_ui.update(preset=preset, custom=False)
+        render_chart_controls()
+        build_dashboard_chart(generate_missing=False)
+
+    def chart_set_metric(metric: str) -> None:
+        chart_ui["metric"] = metric
+        dashboard_chart_type.value = metric
+        render_chart_controls()
+        if dashboard_chart_state["built"]:
+            build_dashboard_chart(generate_missing=False)
+        elif page.controls:
+            page.update(chart_metric_row)
+
+    def chart_toggle_custom(_e=None) -> None:
+        chart_ui["custom"] = not chart_ui["custom"]
+        render_chart_controls()
+
+    def render_chart_controls() -> None:
+        metric, preset = chart_ui["metric"], chart_ui["preset"]
+        chart_metric_row.controls = [
+            chart_chip(label, metric == key, lambda _e, k=key: chart_set_metric(k))
+            for key, label in (("profit", "Прибыль"), ("revenue", "Оборот"), ("margin", "Рентабельность"))
+        ]
+        chart_period_row.controls = [
+            *[chart_chip(label, preset == key and not chart_ui["custom"], lambda _e, k=key: chart_set_preset(k))
+              for key, label in (("6", "6 месяцев"), ("12", "12 месяцев"), ("all", "Всё время"))],
+            chart_chip("Свой период", chart_ui["custom"], chart_toggle_custom),
+            ft.TextButton("Открыть в браузере", icon=ft.Icons.OPEN_IN_NEW, on_click=open_interactive_dashboard_chart,
+                          tooltip="Интерактивный график с подсказками при наведении"),
+        ]
+        chart_custom_row.visible = bool(chart_ui["custom"])
+        if page.controls:
+            page.update(chart_metric_row, chart_period_row, chart_custom_row)
+
+    chart_custom_row.controls = [
+        dashboard_chart_from_m, dashboard_chart_from_y, ft.Text("—", size=16, color=MUTED), dashboard_chart_to_m, dashboard_chart_to_y,
+        ft.Button("Построить", icon=ft.Icons.SHOW_CHART, bgcolor=PRIMARY, color="white", on_click=build_dashboard_chart),
+    ]
+    render_chart_controls()
+
     dash = ft.Column(
         [
             dash_header,
@@ -4571,25 +4726,12 @@ def main(page: ft.Page) -> None:
                 border=ft.Border.all(1, BORDER),
                 content=ft.Column(
                     [
-                        ft.Row(
-                            [
-                                dashboard_chart_type,
-                                dashboard_chart_from_m,
-                                dashboard_chart_from_y,
-                                ft.Text("—", size=16, color=MUTED),
-                                dashboard_chart_to_m,
-                                dashboard_chart_to_y,
-                                ft.Button("Построить", icon=ft.Icons.SHOW_CHART, bgcolor=PRIMARY, color="white", on_click=build_dashboard_chart),
-                                ft.TextButton("Интерактивный", on_click=open_interactive_dashboard_chart),
-                            ],
-                            spacing=10,
-                            run_spacing=10,
-                            wrap=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
+                        chart_metric_row,
+                        chart_period_row,
+                        chart_custom_row,
                         dashboard_chart_panel,
                     ],
-                    spacing=16,
+                    spacing=12,
                 ),
             ),
         ],
@@ -6043,18 +6185,9 @@ def main(page: ft.Page) -> None:
         reveal_path(folder, "ads reports")
 
     # ---------------------------------------------------------------- Реклама: навигация (тип → кампании → кампания)
-    ADS_TYPES = [
-        ("cpc", "Оплата за клик", "Поднимайте товары в поиске и рекомендациях Ozon и платите за клики. С помощью инструмента можно привлечь потенциальных покупателей и увеличить продажи"),
-        ("cpo", "Оплата за заказ", "Поднимайте товары выше в поиске Ozon и платите только за заказы. С помощью инструмента можно усилить продвижение товаров в «Оплате за клик»"),
-        ("media", "Медийная реклама", "Повышайте узнаваемость бренда, рассказывайте о новинках и акциях с помощью баннеров на главной странице, в каталоге и поиске Ozon"),
-        ("collections", "Подборки товаров", "Создавайте страницу с вашими товарами и делитесь ей с покупателями в рассылках, соцсетях или за пределами Ozon"),
-        ("external", "Внешнее продвижение", "Продвигайте товары в соцсетях с помощью блогеров, чтобы повысить охваты и привлечь внимание покупателей"),
-        ("promo", "Акции", "Участвуйте в акциях от Ozon, чтобы повысить продажи. Акционным бустингом можно управлять: чем выше скидка, тем больше бустинга"),
-        ("b2b", "Продажи юридическим лицам", "Юрлица чаще заказывают оптом и повышают средний чек"),
-    ]
     ADS_PERIOD_PRESETS = (7, 14, 31, 90)
     ads_nav: dict[str, object] = {
-        "screen": "types", "campaign_id": None, "preset": 31,
+        "screen": "list", "campaign_id": None, "preset": 31,
         "from": date.today() - timedelta(days=30), "to": date.today(),
         "list": None, "list_busy": False, "list_error": None, "opened": set(),
     }
@@ -6150,7 +6283,11 @@ def main(page: ft.Page) -> None:
                 set_status("Реклама", f"Кампаний за период: {len(ads_nav['list']['campaigns'])}.", PRIMARY, busy=False)
             except Exception as exc:
                 ads_nav["list_error"] = str(exc)
-                set_status("Реклама", f"Не удалось загрузить кампании: {exc}", DANGER, busy=False)
+                if "OZON_PERF" in str(exc):
+                    set_status("Реклама", "Рекламный кабинет не подключён.", PRIMARY, busy=False)
+                    hide_idle_status()
+                else:
+                    set_status("Реклама", f"Не удалось загрузить кампании: {exc}", DANGER, busy=False)
             finally:
                 ads_nav["list_busy"] = False
             render_ads_view()
@@ -6188,29 +6325,6 @@ def main(page: ft.Page) -> None:
             return f"{ads_rub(c['weekly_budget'])} в неделю"
         return f"{ads_rub(c['daily_budget'])} в день" if c["daily_budget"] else "без лимита"
 
-    def render_ads_types() -> list[ft.Control]:
-        pal = ads_palette()
-        cards = []
-        for key, title, description in ADS_TYPES:
-            if key == "cpc":
-                footer = ft.Button("Открыть кампании", bgcolor=PRIMARY, color="white", on_click=lambda _e: ads_go("list"))
-            elif key == "promo":
-                footer = ft.TextButton("Открыть раздел «Акции»", on_click=lambda _e: open_section(actions))
-            else:
-                footer = ads_text("Скоро", 12, pal["muted"], ft.FontWeight.W_700)
-            enabled = key in ("cpc", "promo")
-            cards.append(ft.Container(
-                col={"md": 6, "xl": 4},
-                content=ads_box(
-                    ft.Column([ads_text(title, 16, weight=ft.FontWeight.W_800), ads_text(description, 12, pal["muted"]), footer], spacing=10),
-                    height=190, opacity=1 if enabled else 0.55,
-                    on_click=(lambda _e: ads_go("list")) if key == "cpc" else None,
-                    ink=key == "cpc",
-                ),
-            ))
-        return [*ads_header("Реклама", "Продвижение товаров. Пока программа работает с «Оплатой за клик»."),
-                ft.ResponsiveRow(cards, run_spacing=14, spacing=14)]
-
     def render_ads_period_bar() -> ft.Control:
         pal = ads_palette()
         chips = []
@@ -6240,12 +6354,23 @@ def main(page: ft.Page) -> None:
 
     def render_ads_list() -> list[ft.Control]:
         pal = ads_palette()
-        controls = [*ads_header("Оплата за клик", "Кампании, которые работают сейчас или работали в выбранном периоде. Нажмите на кампанию, чтобы подобрать ставки.",
-                                back=("Типы рекламы", lambda: ads_go("types"))),
+        # Раньше здесь была витрина из семи видов рекламы, из которых работал один. Сразу открываем рабочее.
+        controls = [*ads_header("Реклама · оплата за клик",
+                                "Кампании, которые работают сейчас или работали в выбранном периоде. Нажмите на кампанию, "
+                                "чтобы подобрать ставки. Другие виды рекламы Ozon программа пока не поддерживает; "
+                                "акциями управляет раздел «Акции»."),
                     render_ads_period_bar()]
         if ads_nav["list_busy"]:
             controls.append(ads_box(ft.Row([ft.ProgressRing(width=22, height=22, stroke_width=2.4),
                                             ads_text("Загружаю кампании и показатели за период…", 13, pal["muted"])], spacing=12)))
+        elif ads_nav["list_error"] and "OZON_PERF" in str(ads_nav["list_error"]):
+            # Ключей рекламного кабинета нет — это не сбой, а шаг настройки.
+            controls.append(ads_box(ft.Column([
+                ads_text("Рекламный кабинет не подключён", 15, weight=ft.FontWeight.W_700),
+                ads_text("Нужны Client ID и Client Secret из кабинета Ozon: «Продвижение» → «API». "
+                         "Добавьте их в подключениях — и здесь появятся кампании.", 13, pal["muted"]),
+                ft.Button("Настроить подключения", bgcolor=PRIMARY, color="white", on_click=open_marketplace_settings),
+            ], spacing=8)))
         elif ads_nav["list_error"]:
             controls.append(ads_box(ads_text(f"Не удалось загрузить кампании: {ads_nav['list_error']}", 13, pal["bad"])))
         elif isinstance(ads_nav["list"], dict):
@@ -6301,9 +6426,7 @@ def main(page: ft.Page) -> None:
 
     def render_ads_view(push_update: bool = True) -> None:
         screen = ads_nav["screen"]
-        if screen == "types":
-            ads_view.controls = render_ads_types()
-        elif screen == "list":
+        if screen == "list":
             ads_view.controls = render_ads_list()
         else:
             ads_view.controls = render_ads_campaign()
@@ -7392,6 +7515,7 @@ def main(page: ft.Page) -> None:
                 ft.Row(
                     [
                         ai_new_chat_button,
+                        ai_tools_button,
                     ],
                     spacing=4,
                 ),
@@ -7636,10 +7760,15 @@ def main(page: ft.Page) -> None:
         width=320,
     )
 
+    # «Установить / Скачать» появляется, только когда проверка нашла новую версию.
+    update_install_button = ft.Button(
+        "Скачать обновление" if FROZEN else "Установить обновление", bgcolor=PRIMARY, color="white", visible=False,
+        on_click=lambda _e: job("Установка обновления", [str(PYTHON), str(SCRIPTS / "_auto_update.py"), "--yes", "--no-restart"]))
+
     settings = ft.Column(
         [
             ft.Text("Настройки", size=26, weight=ft.FontWeight.W_800, color=TEXT),
-            ft.Text("Системные действия и рабочие артефакты проекта.", size=13, color=MUTED),
+            ft.Text("Подключения, папка с данными, обновления и диагностика.", size=13, color=MUTED),
             ft.ResponsiveRow(
                 run_spacing=14,
                 spacing=14,
@@ -7648,24 +7777,13 @@ def main(page: ft.Page) -> None:
                         "Ozon и Wildberries",
                         "Подключение маркетплейсов и настройка ключей API.",
                         [
-                            ft.Button("Открыть корень проекта", on_click=lambda _e: reveal_path(ROOT, "корень проекта")),
                             ft.Button("Настроить подключения", on_click=open_marketplace_settings),
-                            ft.TextButton("Проверить баланс Ozon", on_click=open_balance_check),
+                            ft.Button("Проверить баланс Ozon", on_click=open_balance_check),
                             ft.Text("Для бизнес-сводки WB нужен доступ токена к категории «Финансы».", size=12, color=MUTED),
                         ],
                         width=320,
                     ),
                     *([data_folder_card] if FROZEN else []),
-                    card(
-                        "Рабочие файлы",
-                        "Быстрый доступ к ключевым папкам и costs.xlsx.",
-                        [
-                            ft.Button("Открыть costs.xlsx", on_click=lambda _e: reveal_path(ROOT / "costs.xlsx", "costs.xlsx")),
-                            ft.TextButton("reports", on_click=lambda _e: reveal_path(ROOT / "reports", "reports")),
-                            ft.TextButton("ABC&XYZ reports", on_click=lambda _e: reveal_path(ROOT / "ABC&XYZ reports", "ABC&XYZ reports")),
-                        ],
-                        width=320,
-                    ),
                     card(
                         "Проверка обновлений",
                         "«Проверить» показывает новую версию и что в ней изменилось. «Скачать» открывает страницу новой "
@@ -7673,12 +7791,16 @@ def main(page: ft.Page) -> None:
                         "«Проверить» показывает новую версию и что в ней изменилось. «Установить» делает резервную копию, "
                         "ставит новую версию из GitHub и сохраняет ваши данные; после установки перезапустите приложение.",
                         [
-                            ft.Button("Проверить обновления", bgcolor=ACCENT, color="white",
-                                      on_click=lambda _e: job("Проверка обновлений", [str(PYTHON), str(SCRIPTS / "_auto_update.py")])),
-                            ft.TextButton("Скачать обновление" if FROZEN else "Установить обновление",
-                                          on_click=lambda _e: job("Установка обновления",
-                                                                  [str(PYTHON), str(SCRIPTS / "_auto_update.py"), "--yes", "--no-restart"])),
+                            ft.Button("Проверить обновления",
+                                      on_click=lambda _e: job(UPDATE_CHECK_TITLE, [str(PYTHON), str(SCRIPTS / "_auto_update.py")])),
+                            update_install_button,
                         ],
+                        width=320,
+                    ),
+                    card(
+                        "Диагностика",
+                        "Если что-то работает не так: журнал отладки записывает подробности, открыть его — клавиша F2.",
+                        [debug_button],
                         width=320,
                     ),
                 ],
@@ -8506,10 +8628,10 @@ def main(page: ft.Page) -> None:
                 dashboard_state["store"] = active_store["value"]
                 dashboard_chart.visible = False
                 dashboard_chart_note.value = ""
-                set_dashboard_chart_feedback("empty", "Постройте график", "Выберите метрику и период, затем постройте график.")
+                set_dashboard_chart_feedback("empty", "Постройте график", "Выберите период — график построится сразу.")
             refresh_dashboard(push_update=False)
         if is_ozon and views[selected_index] is ads_view:
-            ads_nav["screen"] = "types"
+            ads_nav["screen"] = "list"
             render_ads_view(push_update=False)
         if is_ozon and views[selected_index] is analysis_view:
             render_analysis_view(push_update=False)
@@ -8537,11 +8659,12 @@ def main(page: ft.Page) -> None:
             ai_apply_chat_theme()
         store_name = "Ozon" if is_ozon else "Wildberries"
         page.title = f"{store_name} — OzonReportX"
-        section_name = "Цены" if not is_ozon and views[selected_index] is pricing else section_names[selected_index]
-        set_status("Раздел открыт", f"{store_name} · {section_name}", PRIMARY, busy=False)
+        hide_idle_status()
         page.update()
         if is_ozon and views[selected_index] is pricing:
             enter_pricing_tab()
+        if is_ozon and views[selected_index] is ads_view and ads_nav["list"] is None and not ads_nav["list_busy"]:
+            ads_load_list()
         if is_ozon and views[selected_index] is actions and not calendar_state["started"]:
             calendar_load()
         if is_ozon and views[selected_index] is actions and not auto_state["started"]:
@@ -8633,8 +8756,8 @@ def main(page: ft.Page) -> None:
         ft.NavigationRailDestination(icon=ft.Icons.MANAGE_SEARCH_OUTLINED, selected_icon=ft.Icons.MANAGE_SEARCH, label="Поиск"),
         ft.NavigationRailDestination(icon=ft.Icons.INVENTORY_2_OUTLINED, selected_icon=ft.Icons.INVENTORY_2, label="Поставки"),
         ft.NavigationRailDestination(icon=ft.Icons.WAREHOUSE_OUTLINED, selected_icon=ft.Icons.WAREHOUSE, label="Остатки"),
-        ft.NavigationRailDestination(icon=ft.Icons.SETTINGS_OUTLINED, selected_icon=ft.Icons.SETTINGS, label="Settings"),
-        ft.NavigationRailDestination(icon=ft.Icons.FOLDER_OPEN_OUTLINED, selected_icon=ft.Icons.FOLDER_OPEN, label="Files"),
+        ft.NavigationRailDestination(icon=ft.Icons.SETTINGS_OUTLINED, selected_icon=ft.Icons.SETTINGS, label="Настройки"),
+        ft.NavigationRailDestination(icon=ft.Icons.FOLDER_OPEN_OUTLINED, selected_icon=ft.Icons.FOLDER_OPEN, label="Файлы"),
     ]
 
     rail = ft.NavigationRail(
@@ -8743,6 +8866,7 @@ def main(page: ft.Page) -> None:
         )
         status_detail.color = "#A1A1A6" if dark else "#6E6E73"
         top_tools_shell.bgcolor = "#D020252A" if dark else "#FAFBFE"
+        top_brand_title.color = "#F3F4F6" if dark else TEXT
         top_tools_shell.border = ft.Border.all(1, "#3A4348" if dark else "#E1E5EE")
         splash_overlay.bgcolor = "#CC111214" if dark else "#D8F5F5F7"
         splash_card.bgcolor = "#20262B" if dark else "#FFFFFF"
@@ -8809,11 +8933,11 @@ def main(page: ft.Page) -> None:
         sidebar.width = 92 if collapsed else 264
         sidebar_button.selected = collapsed
         sidebar_button.tooltip = "Развернуть меню" if collapsed else "Свернуть меню"
-        tools = [menu_bar_inner, theme_button, sidebar_button]
+        tools = [theme_button, sidebar_button]
         top_tools_shell.content = (
             ft.Column(tools, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
             if collapsed
-            else ft.Row(tools, spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+            else ft.Row([top_brand, *tools], spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         )
         menu_bar_inner.padding = ft.Padding.symmetric(horizontal=4 if collapsed else 10, vertical=6)
         rail.extended = not collapsed
@@ -8859,10 +8983,21 @@ def main(page: ft.Page) -> None:
         bgcolor="#23282D",
         border=ft.Border.all(1, "#384046"),
     )
+    top_brand_title = ft.Text("OzonReportX", size=15, weight=ft.FontWeight.W_800, color=TEXT)
+    top_brand = ft.Row(
+        [
+            ft.Container(
+                content=ft.Image(src=str((CODE_ROOT / "img" / "ozonreportx-mark.svg").resolve()), width=20, height=20),
+                width=32, height=32, bgcolor="#0D6B5B", border_radius=10, alignment=ft.Alignment(0, 0),
+            ),
+            top_brand_title,
+        ],
+        spacing=10, expand=True, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+    )
     top_tools_shell = ft.Container(
         content=ft.Row(
             [
-                menu_bar_inner,
+                top_brand,
                 theme_button,
                 sidebar_button,
             ],
@@ -9012,6 +9147,7 @@ def main(page: ft.Page) -> None:
         render_actions_calendar(push_update=False)
         splash_overlay.visible = False
         set_status("Готово", "Интерфейс готов к работе.", PRIMARY, busy=False)
+        hide_idle_status()
         page.update()
         if needs_setup(ROOT):
             open_marketplace_settings()

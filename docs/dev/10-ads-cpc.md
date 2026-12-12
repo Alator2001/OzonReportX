@@ -1,6 +1,7 @@
 # 10. Реклама «Оплата за клик»
 
-Вкладка «Реклама». Код: `scripts/ads_cpc.py` (подбор ставок), `scripts/performance_api.py` (расход для месячного
+Вкладка «Реклама» сразу открывает список кампаний «Оплаты за клик» (витрины других видов рекламы больше нет).
+Код: `scripts/ads_cpc.py` (подбор ставок), `scripts/performance_api.py` (расход для месячного
 отчёта, см. [04](04-monthly-report.md#6-реклама)). Нужны ключи Performance API (`OZON_PERF_CLIENT_ID`,
 `OZON_PERF_API_KEY`), иначе `PerfClient()` бросает «Не заданы OZON_PERF_CLIENT_ID и OZON_PERF_API_KEY…».
 
