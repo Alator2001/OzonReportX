@@ -38,6 +38,10 @@ try:
 except Exception:  # модуль автоакций необязателен для запуска интерфейса
     auto_actions = None
 try:
+    from scripts import self_update
+except Exception:  # без автообновления программа работает
+    self_update = None
+try:
     from scripts import limit_price
     LIMIT_IMPORT_ERROR = None
 except Exception as exc:  # ползунок предельной цены необязателен для запуска интерфейса
@@ -1344,8 +1348,36 @@ def system_prefers_dark(brightness: ft.Brightness | None) -> bool:
     return brightness != ft.Brightness.LIGHT
 
 
+def close_for_update(page: ft.Page) -> None:
+    """Закрыть программу, чтобы установщик обновления заменил её. Если окно не закроется само — выход через 4 с."""
+    def hard_exit() -> None:
+        time.sleep(4)
+        os._exit(0)
+
+    threading.Thread(target=hard_exit, daemon=True).start()
+    try:
+        page.run_task(page.window.destroy)
+    except Exception:
+        os._exit(0)
+
+
 def main(page: ft.Page) -> None:
     page.title = "OzonReportX"
+    # Обновление, скачанное в прошлый раз, ставится при запуске — до того, как пользователь начнёт работу.
+    if FROZEN and self_update is not None:
+        record = self_update.pending()
+        if record and self_update.can_install() is None:
+            page.add(ft.Container(expand=True, alignment=ft.Alignment(0, 0), content=ft.Column([
+                ft.ProgressRing(), ft.Text(f"Устанавливаю OzonReportX {record['version']}…", size=16),
+                ft.Text("Программа откроется сама через несколько секунд. Ваши данные не меняются.", size=12)],
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER, tight=True)))
+            try:
+                self_update.install(record)
+                close_for_update(page)
+                return
+            except Exception as exc:  # установка не удалась — работаем в текущей версии
+                page.controls.clear()
+                print(f"⚠️ Обновление не установлено: {exc}")
     try:
         migrate_reports(ROOT)  # отчёты из общей кучи reports/ — в reports/Ozon|WB/<год>/
     except OSError as exc:
@@ -7870,10 +7902,87 @@ def main(page: ft.Page) -> None:
         width=320,
     )
 
-    # «Установить / Скачать» появляется, только когда проверка нашла новую версию.
+    # ---------------------------------------------------------------- Обновление программы
+    # Сборка (.app / .exe) обновляется сама: проверка при запуске и раз в 6 часов, тихое скачивание, установка
+    # по «Перезапустить и обновить» или при следующем запуске. Версия из исходников — прежний _auto_update.py.
+    update_state: dict[str, object] = {"busy": False, "record": None, "info": None}
+    update_status_text = ft.Text("", size=12, color=MUTED)
+
+    def set_update_status(text: str, push: bool = True) -> None:
+        update_status_text.value = text
+        if push:
+            ui_queue.put(("call", lambda: page.update(update_status_text, update_install_button)))
+
+    def update_install_now(_e=None) -> None:
+        if not FROZEN:
+            job("Установка обновления", [str(PYTHON), str(SCRIPTS / "_auto_update.py"), "--yes", "--no-restart"])
+            return
+        record = update_state.get("record")
+        if not isinstance(record, dict) or self_update is None:
+            return
+        try:
+            self_update.install(record)
+        except Exception as exc:
+            toast(f"Обновление не установлено: {exc}", True)
+            return
+        set_status("Обновление", f"Устанавливаю {record['version']} — программа откроется снова.", PRIMARY, busy=True)
+        page.update()
+        close_for_update(page)
+
     update_install_button = ft.Button(
-        "Скачать обновление" if FROZEN else "Установить обновление", bgcolor=PRIMARY, color="white", visible=False,
-        on_click=lambda _e: job("Установка обновления", [str(PYTHON), str(SCRIPTS / "_auto_update.py"), "--yes", "--no-restart"]))
+        "Перезапустить и обновить" if FROZEN else "Установить обновление", bgcolor=PRIMARY, color="white", visible=False,
+        icon=ft.Icons.SYSTEM_UPDATE_ALT, on_click=update_install_now)
+
+    def update_check(manual: bool = False) -> None:
+        """Проверка и скачивание в фоне. manual — нажата кнопка: сообщаем и «последняя версия», и ошибки."""
+        if not FROZEN:
+            job(UPDATE_CHECK_TITLE, [str(PYTHON), str(SCRIPTS / "_auto_update.py")])
+            return
+        if self_update is None or update_state["busy"]:
+            return
+        update_state["busy"] = True
+        if manual:
+            set_update_status("Проверяю…")
+
+        def worker() -> None:
+            try:
+                record = self_update.pending()
+                if record is None:
+                    info = self_update.check()
+                    update_state["info"] = info
+                    if not info["available"]:
+                        set_update_status(info["message"])
+                        return
+                    problem = self_update.can_install()
+                    if problem:
+                        set_update_status(f"Вышла версия {info['version']}. {problem}")
+                        return
+                    last = {"pct": -10}
+
+                    def progress(share: float) -> None:
+                        pct = int(share * 100)
+                        if pct >= last["pct"] + 10:
+                            last["pct"] = pct
+                            set_update_status(f"Скачиваю версию {info['version']}: {pct}%")
+
+                    record = self_update.download(info, progress)
+                update_state["record"] = record
+                update_install_button.visible = True
+                set_update_status(f"Версия {record['version']} скачана. Перезапустите программу — обновление "
+                                  "установится, данные останутся на месте.")
+                ui_queue.put(("call", lambda: toast(f"Обновление {record['version']} готово: «Настройки» → "
+                                                    "«Перезапустить и обновить» или просто перезапустите программу.")))
+            except Exception as exc:
+                set_update_status(f"Не удалось проверить обновления: {exc}" if manual else "Проверю обновления позже.")
+            finally:
+                update_state["busy"] = False
+
+        page.run_thread(worker)
+
+    def update_loop() -> None:
+        while True:
+            update_check()
+            time.sleep(6 * 3600)
 
     settings = ft.Column(
         [
@@ -7895,14 +8004,15 @@ def main(page: ft.Page) -> None:
                     ),
                     *([data_folder_card] if FROZEN else []),
                     card(
-                        "Проверка обновлений",
-                        "«Проверить» показывает новую версию и что в ней изменилось. «Скачать» открывает страницу новой "
-                        "версии: установите её поверх старой, данные в папке с данными сохранятся." if FROZEN else
+                        "Обновления",
+                        f"Версия {self_update.current_version() if self_update else ''}. Программа сама проверяет новые версии "
+                        "и скачивает их в фоне; установка — при перезапуске. Отчёты, ключи, себестоимость и настройки "
+                        "лежат в папке с данными и не меняются." if FROZEN else
                         "«Проверить» показывает новую версию и что в ней изменилось. «Установить» делает резервную копию, "
                         "ставит новую версию из GitHub и сохраняет ваши данные; после установки перезапустите приложение.",
                         [
-                            ft.Button("Проверить обновления",
-                                      on_click=lambda _e: job(UPDATE_CHECK_TITLE, [str(PYTHON), str(SCRIPTS / "_auto_update.py")])),
+                            update_status_text,
+                            ft.Button("Проверить обновления", on_click=lambda _e: update_check(manual=True)),
                             update_install_button,
                         ],
                         width=320,
@@ -9248,6 +9358,8 @@ def main(page: ft.Page) -> None:
         render_actions_calendar(push_update=False)
         splash_overlay.visible = False
         set_status("Готово", "Интерфейс готов к работе.", PRIMARY, busy=False)
+        if FROZEN and self_update is not None:
+            threading.Thread(target=update_loop, daemon=True).start()
         hide_idle_status()
         page.update()
         if needs_setup(ROOT):

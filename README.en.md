@@ -238,8 +238,9 @@ changes anything in WB.
 | `costs.xlsx`, `wb_costs.xlsx` | Ozon cost of goods and prices / WB cost of goods |
 | `.env` | API keys |
 
-**Updates:** «Настройки» → «Проверить обновления» (Check for updates). For the ready-made app, download the new archive
-and replace the app — your data stays.
+**Updates:** the ready-made app (from 3.8.1) updates itself: it finds a new version, downloads it in the background and
+installs it on the next launch or via «Настройки» → «Перезапустить и обновить» (Restart and update). Your reports, keys,
+costs and settings stay. Versions before 3.8.1 need one manual update — download the new archive and replace the app.
 
 **Moving:** run `Export_Data.bat` / `Export_Data.command` on the old computer and `Import_Data.bat` / `Import_Data.command`
 on the new one. The archive contains your keys — don't share it and delete it afterwards.
