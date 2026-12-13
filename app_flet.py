@@ -161,7 +161,9 @@ COSTS_MAIN_COLUMN_EXPANDS = {
 }
 # Колонка только для отображения: берётся с листа «Акции», в «Основной» не пишется.
 PRICING_BOOST_COLUMN = "Бустинг в акциях"
-COSTS_TABLE_COLUMNS = [*COSTS_MAIN_COLUMNS, PRICING_BOOST_COLUMN]
+# «Цена с учётом акций и скидок» в таблице не показываем: почти всегда совпадает с ценой на Ozon. В costs.xlsx колонка
+# остаётся — по ней считается рентабельность, если цена в акции отличается.
+COSTS_TABLE_COLUMNS = [*(c for c in COSTS_MAIN_COLUMNS if c != "Цена с учётом акций и скидок"), PRICING_BOOST_COLUMN]
 # Короткие заголовки таблицы «Товары»: полные названия колонок costs.xlsx не помещаются и рвутся посреди слова.
 # Полное название — в подсказке к заголовку.
 COSTS_HEADER_LABELS = {
@@ -169,7 +171,6 @@ COSTS_HEADER_LABELS = {
     "Минимальная цена продажи": "Мин. цена",
     "Желательная цена продажи": "Желательная",
     "Текущая цена на Ozon": "Цена на Ozon",
-    "Цена с учётом акций и скидок": "Цена в акции",
     "Текущая ожидаемая рентабельность": "Рентабельность",
     "Ожидаемая чистая прибыль": "Прибыль с шт.",
     PRICING_BOOST_COLUMN: "Бустинг",
@@ -507,22 +508,6 @@ def _build_costs_cell(column: str, cell_payload: dict[str, object] | None, dark:
             data="preserve_excel_text" if (fill_color or font_color) else None,
         ),
     )
-
-
-def _promo_price_matches(column: str, row: dict[str, dict[str, object]]) -> bool:
-    """«Цена в акции» совпадает с ценой на Ozon — обычный случай; такую цену показываем приглушённо, чтобы выделялись отличия."""
-    if column != "Цена с учётом акций и скидок":
-        return False
-    promo = as_float((row.get(column) or {}).get("value"))
-    current = as_float((row.get("Текущая цена на Ozon") or {}).get("value"))
-    return promo is not None and current is not None and round(promo) == round(current)
-
-
-def _same_as_ozon_price_cell(expand: int, value=None, dark: bool = False) -> ft.Control:
-    return ft.Container(expand=expand, padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-                        tooltip="Совпадает с ценой на Ozon — товар сейчас без скидки акции",
-                        content=ft.Text(_format_costs_preview_value("Цена с учётом акций и скидок", value), size=12,
-                                        color="#8E959B" if dark else "#9A9AA0", selectable=True))
 
 
 def _pricing_conditional_fill(
@@ -1530,7 +1515,8 @@ def main(page: ft.Page) -> None:
     pricing_stats_area = ft.Container()
     # Без своей прокрутки: таблица растёт по высоте, прокручивается только страница.
     pricing_costs_list = ft.Column(spacing=0)
-    pricing_costs_save_button = ft.Button("Сохранить изменения", bgcolor=PRIMARY, color="white", disabled=True)
+    # Кнопка появляется, только когда в таблице есть несохранённые правки.
+    pricing_costs_save_button = ft.Button("Сохранить изменения", bgcolor=PRIMARY, color="white", disabled=True, visible=False)
     pricing_costs_editors: dict[int, dict[str, ft.TextField]] = {}
     pricing_costs_dirty = {"value": False, "revision": 0}
     pricing_costs_snapshot = {"signature": None}
@@ -3454,7 +3440,7 @@ def main(page: ft.Page) -> None:
     def set_pricing_costs_dirty(flag: bool, push_update: bool = False) -> None:
         pricing_costs_dirty["value"] = flag
         pricing_costs_save_button.disabled = not flag
-        pricing_costs_save_button.text = "Сохранить изменения *" if flag else "Сохранить изменения"
+        pricing_costs_save_button.visible = flag
         if push_update and page.controls:
             page.update(pricing_costs_save_button)
 
@@ -3620,8 +3606,6 @@ def main(page: ft.Page) -> None:
                             [
                                 build_costs_edit_field(row_number, column, row.get(column), dark, COSTS_MAIN_COLUMN_EXPANDS[column])
                                 if column in EDITABLE_COSTS_COLUMNS and row_number >= 2
-                                else _same_as_ozon_price_cell(COSTS_MAIN_COLUMN_EXPANDS[column], (row.get(column) or {}).get("value"), dark)
-                                if _promo_price_matches(column, row)
                                 else _build_costs_cell(column, row.get(column), dark, COSTS_MAIN_COLUMN_EXPANDS[column])
                                 for column in COSTS_TABLE_COLUMNS
                             ],
@@ -4062,23 +4046,8 @@ def main(page: ft.Page) -> None:
             if item.get("recommended_action") == "approve" and item.get("approve_payload") is not None
         ]
         attention_items = [item for item in items if item not in auto_ready_items]
-        # Сколько всего новых — уже в плашке рядом с заголовком; здесь только как они разделились.
-        discount_overview_row.controls = [
-            fact_chip(
-                "Можно одобрить автоматически",
-                str(len(auto_ready_items)),
-                tone=semantic_surface("positive", dark=dark) if auto_ready_items else semantic_surface("neutral_alt", dark=dark),
-                col=6,
-                variant="secondary",
-            ),
-            fact_chip(
-                "Нужно ваше решение",
-                str(len(attention_items)),
-                tone=semantic_surface("warning", dark=dark) if attention_items else semantic_surface("neutral_alt", dark=dark),
-                col=6,
-                variant="secondary",
-            ),
-        ]
+        # Счётчики — одной строкой в подзаголовке (ниже), без отдельных карточек.
+        discount_overview_row.controls = []
         if not items:
             discount_dialog_status.value = "Новых заявок нет — когда появятся, здесь будет рекомендация по каждой."
             discount_dialog_badge_shell.bgcolor = semantic_surface("neutral_alt", dark=dark)
@@ -4100,7 +4069,7 @@ def main(page: ft.Page) -> None:
         discount_dialog_status.value = (
             "Идёт обработка заявок. По завершении список обновится."
             if busy
-            else "Зелёные строки проходят автоматически. Рискованные решения остаются доступны для ручного подтверждения."
+            else f"{len(auto_ready_items)} можно одобрить автоматически · {len(attention_items)} — нужно ваше решение"
         )
         header = ft.Container(
             padding=10,
@@ -4811,54 +4780,117 @@ def main(page: ft.Page) -> None:
         return ft.Container(content=content, padding=padding, border_radius=18, bgcolor=semantic_surface("neutral", dark=False),
                             border=ft.Border.all(1, BORDER), **kwargs)
 
-    def save_margin(_e=None) -> None:
-        error = valid_margin(margin_min.value or "", margin_des.value or "")
-        if error:
-            toast(error, True)
-            return
-        job("Сохранение маржи", [str(PYTHON), str(SCRIPTS / "ui_actions.py"), "save-margin",
-                                 "--min-margin", (margin_min.value or "").replace(",", "."),
-                                 "--desired-margin", (margin_des.value or "").replace(",", ".")])
+    # Маржа хранится долями (0.17) в margin_min / margin_des — их читают расчёт и сохранение. На экране — проценты:
+    # в шапке «таблетка» «Маржа 17–30 %», правка — в коротком диалоге.
+    def margin_pct(value: str) -> str:
+        number = as_float((value or "").replace(",", "."))
+        return f"{number * 100:g}".replace(".", ",") if number is not None else "—"
 
-    for field, label in ((margin_min, "Мин. маржа"), (margin_des, "Желаемая")):
-        field.label = label
-        field.width = 120
-        field.dense = True
-        field.tooltip = "Доля, например 0.25 = 25%. Минимальная маржа — порог «ниже нельзя», желаемая — цель расчёта."
-        field.on_submit = save_margin
+    margin_pill_text = ft.Text("", size=13, weight=ft.FontWeight.W_600, color=TEXT)
+
+    def refresh_margin_pill() -> None:
+        margin_pill_text.value = f"Маржа {margin_pct(margin_min.value)}–{margin_pct(margin_des.value)} %"
+
+    refresh_margin_pill()
+
+    def open_margin_dialog(_e=None) -> None:
+        dark = current_dark["value"]
+        ink, muted = ("#F3F4F6", "#B6C0BC") if dark else (TEXT, MUTED)
+        low = ft.TextField(label="Минимальная, %", value=margin_pct(margin_min.value), width=180, suffix="%", autofocus=True)
+        high = ft.TextField(label="Желательная, %", value=margin_pct(margin_des.value), width=180, suffix="%")
+        error = ft.Text("", size=12, color=DANGER)
+
+        def save(_e=None) -> None:
+            try:
+                a = float((low.value or "").replace(",", ".")) / 100
+                b = float((high.value or "").replace(",", ".")) / 100
+            except ValueError:
+                error.value = "Введите числа, например 17 и 30."
+                page.update(error)
+                return
+            problem = valid_margin(f"{a:.4f}", f"{b:.4f}")
+            if problem:
+                error.value = problem.replace("в формате 0.25", "в процентах").replace("(0, 1)", "от 0 до 100 %")
+                page.update(error)
+                return
+            margin_min.value, margin_des.value = f"{a:.4f}".rstrip("0").rstrip("."), f"{b:.4f}".rstrip("0").rstrip(".")
+            refresh_margin_pill()
+            page.pop_dialog()
+            if page.controls:
+                page.update(margin_pill_text)
+            launch_recommended_prices()  # сохраняет маржу и пересчитывает цены
+
+        low.on_submit = high.on_submit = save
+        page.show_dialog(ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Маржа", size=18, weight=ft.FontWeight.W_800, color=ink),
+            bgcolor="#232A2F" if dark else "#FFFDF8",
+            content=ft.Container(width=440, content=ft.Column([
+                ft.Text("Сколько процентов от цены должно оставаться вам после комиссии Ozon, логистики и себестоимости.",
+                        size=13, color=ink),
+                ft.Row([low, high], spacing=12),
+                ft.Text("Минимальная — ниже нельзя: по ней считается минимальная цена, её же можно отправить в Ozon. "
+                        "Желательная — цель, к которой тянется цена. После сохранения цены пересчитаются.", size=12, color=muted),
+                error,
+            ], spacing=12, tight=True)),
+            actions=[ft.TextButton("Отмена", on_click=lambda _e: page.pop_dialog()),
+                     ft.Button("Сохранить и пересчитать", bgcolor=PRIMARY, color="white", on_click=save)],
+            actions_alignment=ft.MainAxisAlignment.END,
+        ))
+
+    MIN_PRICES_TITLE = "Минимальные цены в Ozon"
+
+    def confirm_send_min_prices(_e=None) -> None:
+        """Отправка минимальных цен меняет настройки товаров в Ozon — только после подтверждения."""
+        dark = current_dark["value"]
+
+        def run(_e=None) -> None:
+            page.pop_dialog()
+            job(MIN_PRICES_TITLE, [str(PYTHON), str(SCRIPTS / "ui_actions.py"), "update-min-prices"])
+
+        page.show_dialog(ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Отправить минимальные цены в Ozon?", size=18, weight=ft.FontWeight.W_800, color="#F3F4F6" if dark else TEXT),
+            bgcolor="#232A2F" if dark else "#FFFDF8",
+            content=ft.Container(width=560, content=ft.Column([
+                ft.Text("«Минимальная цена продажи» из таблицы станет минимальной ценой товара в Ozon, и включится "
+                        "«Учитывать минимальную цену при автодобавлении в акции» на 30 дней. Пока учёт действует, "
+                        "Ozon не добавит товар в акцию дешевле этой цены.", size=13, color="#F3F4F6" if dark else TEXT),
+                ft.Text("Если цена на Ozon уже ниже вашей минимальной, Ozon не примет минимальную цену выше цены — "
+                        "тогда защищается текущая цена, а программа покажет, какие товары стоит поднять. Цены продажи "
+                        "не меняются. Через 30 дней учёт нужно продлить — нажмите эту кнопку ещё раз.",
+                        size=12, color="#B6C0BC" if dark else MUTED),
+            ], spacing=10, tight=True)),
+            actions=[ft.TextButton("Отмена", on_click=lambda _e: page.pop_dialog()),
+                     ft.Button("Отправить в Ozon", bgcolor=PRIMARY, color="white", on_click=run)],
+            actions_alignment=ft.MainAxisAlignment.END,
+        ))
 
     pricing_more = ft.PopupMenuButton(
         icon=ft.Icons.MORE_HORIZ,
         tooltip="Ещё",
         items=[
-            ft.PopupMenuItem(content=ft.Text("Обновить минимальные цены в Ozon"),
-                             on_click=lambda _e: job("Обновление минимальных цен", [str(PYTHON), str(SCRIPTS / "ui_actions.py"), "update-min-prices"])),
+            ft.PopupMenuItem(content=ft.Text("Пересчитать цены без обновления из Ozon"), on_click=lambda _e: launch_recommended_prices()),
             ft.PopupMenuItem(content=ft.Text("Перечитать таблицу из costs.xlsx"), on_click=handle_pricing_costs_refresh),
             ft.PopupMenuItem(content=ft.Text("Открыть costs.xlsx"), on_click=lambda _e: reveal_path(ROOT / "costs.xlsx", "costs.xlsx")),
-            ft.PopupMenuItem(content=ft.Text("Открыть папку проекта"), on_click=lambda _e: reveal_path(ROOT, "корень проекта")),
+            ft.PopupMenuItem(content=ft.Text("Открыть папку с данными"), on_click=lambda _e: reveal_path(ROOT, "папка с данными")),
         ],
     )
     pricing_header = ft.ResponsiveRow(
         [
             ft.Container(
-                col={"xs": 12, "lg": 4},
+                col={"xs": 12, "lg": 9},
                 content=ft.Column([ft.Text("Цены и скидки", size=26, weight=ft.FontWeight.W_800, color=TEXT), pricing_costs_status_shell], spacing=2),
             ),
             ft.Container(
-                col={"xs": 12, "lg": 8},
+                col={"xs": 12, "lg": 3},
                 alignment=ft.Alignment(1, 0),
                 content=ft.Row(
                     [
-                        margin_min,
-                        margin_des,
-                        ft.IconButton(icon=ft.Icons.SAVE_OUTLINED, tooltip="Сохранить маржу", on_click=save_margin),
-                        ft.Button("Рассчитать цены", icon=ft.Icons.CALCULATE_OUTLINED, bgcolor=ACCENT, color="white",
-                                  tooltip="Пересчитает минимальную и желательную цену продажи по марже и расходам прошлого месяца",
-                                  on_click=lambda _e: launch_recommended_prices()),
-                        ft.Button("Синхронизировать", icon=ft.Icons.SYNC, bgcolor=PRIMARY, color="white",
-                                  tooltip="Пересчитает минимальную и желательную цену по сохранённой марже и текущей комиссии Ozon, затем обновит текущие цены, рентабельность, прибыль и бустинг. Запускается сама при входе в раздел",
+                        ft.Button("Обновить", icon=ft.Icons.SYNC, bgcolor=PRIMARY, color="white",
+                                  tooltip="Пересчитать цены по текущей комиссии Ozon и подтянуть цены, рентабельность, прибыль и бустинг. "
+                                          "Запускается сама при входе в раздел",
                                   on_click=lambda _e: job(PRICING_SYNC_TITLE, [str(PYTHON), str(SCRIPTS / "ui_actions.py"), "refresh-pricing"])),
-                        pricing_more,
                     ],
                     spacing=10,
                     wrap=True,
@@ -4916,12 +4948,26 @@ def main(page: ft.Page) -> None:
     pricing_table_panel = pricing_panel(
         ft.Column(
             [
+                # Рабочая зона таблицы: маржа — рядом с колонками, которые она пересчитывает (мин./желательная цена,
+                # рентабельность); отправка минимальных цен и действия с costs.xlsx — тоже здесь.
                 ft.Row(
                     [
                         ft.Text("Товары", size=15, weight=ft.FontWeight.W_700, color=TEXT),
-                        ft.Text("Артикул и себестоимость можно править прямо в таблице. Наведите на бустинг, чтобы увидеть акции.",
+                        ft.Container(
+                            content=ft.Row([ft.Icon(ft.Icons.PERCENT, size=15, color=MUTED), margin_pill_text,
+                                            ft.Icon(ft.Icons.EDIT_OUTLINED, size=14, color=MUTED)], spacing=6, tight=True),
+                            padding=ft.Padding.symmetric(horizontal=12, vertical=7), border_radius=999, ink=True,
+                            border=ft.Border.all(1, BORDER), on_click=open_margin_dialog,
+                            tooltip="От маржи считаются минимальная и желательная цена в таблице. Нажмите, чтобы изменить — "
+                                    "цены сразу пересчитаются",
+                        ),
+                        ft.Text("Артикул и себестоимость правятся прямо в таблице. Наведите на бустинг, чтобы увидеть акции.",
                                 size=12, color=MUTED, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                         pricing_costs_save_button,
+                        ft.OutlinedButton("Мин. цены в Ozon", icon=ft.Icons.SHIELD_OUTLINED, on_click=confirm_send_min_prices,
+                                          tooltip="Защита в акциях: отправить минимальные цены из таблицы в Ozon — он не добавит товар "
+                                                  "в акцию дешевле. Действует 30 дней: отправляйте после пересчёта цен и раз в месяц"),
+                        pricing_more,
                     ],
                     spacing=10,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -4956,7 +5002,7 @@ def main(page: ft.Page) -> None:
 
     def short_action_name(name: str) -> str:
         """«Эластичный бустинг. Без ограничения срока действия» → «Эластичный бустинг»; «Максимальный …» → «Макс. …»."""
-        short = name.split(". ")[0].rstrip(".").replace("Максимальный бустинг", "Макс. бустинг")
+        short = name.split(". ")[0].rstrip(".").replace("Максимальный бустинг", "Макс. бустинг").replace("максимальный бустинг", "макс. бустинг")
         return short.split(" с ")[0] if len(short) > 28 else short
 
     LIMIT_SLIDER_INSET = 12
@@ -5005,8 +5051,8 @@ def main(page: ft.Page) -> None:
             limit_state["elasticity"] = limit_price.load_elasticity(ROOT) if limit_price else 2.0
         return float(limit_state["elasticity"])
 
-    def limit_set_elasticity(e: ft.ControlEvent) -> None:
-        limit_state["elasticity"] = float(e.control.value)
+    def limit_set_elasticity(value: float) -> None:
+        limit_state["elasticity"] = float(value)
         try:
             limit_price.save_elasticity(ROOT, limit_state["elasticity"])
         except OSError as exc:
@@ -5162,6 +5208,7 @@ def main(page: ft.Page) -> None:
                 live["apply"].content = f"Применить в Ozon ({count})"
                 live["apply"].disabled = not count or bool(limit_state["busy"])
                 live["reset"].disabled = not count or bool(limit_state["busy"])
+                live["apply"].visible = live["reset"].visible = bool(count)
                 live["changed"].value = f"Изменённые ({count})"
                 page.update(stats, status_row, warning_text, live["apply"], live["reset"], live["changed"])
 
@@ -5210,7 +5257,7 @@ def main(page: ft.Page) -> None:
             *([dtext(f"ограничение Ozon {limit_money(article['ozon_min'])}", 11,
                      pal["warn"] if article.get("min_price") and article["ozon_min"] < article["min_price"] else pal["muted"],
                      tooltip="Минимальная цена в Ozon («ограничение для акций»). Если она ниже вашей минимальной, Ozon может сам "
-                             "добавить товар в акцию и опустить цену. Обновить: «Цены и скидки» → «⋯» → «Обновить минимальные цены в Ozon».")]
+                             "добавить товар в акцию и опустить цену. Обновить: «Цены и скидки» → «Мин. цены в Ozon».")]
               if article.get("ozon_min") else []),
         ], spacing=2)
         scale = ft.Column([
@@ -5314,7 +5361,7 @@ def main(page: ft.Page) -> None:
             rows.append(ft.Text("Ozon опустил «ограничение для акций»", size=14, weight=ft.FontWeight.W_700, color=warn))
             rows += [ft.Text("• " + n["text"], size=12, color=ink) for n in lowered]
             rows.append(ft.Text("Если цена ниже вашей минимальной, Ozon может сам добавить товар в акцию в минус. Вернуть ограничение: "
-                                "«Цены и скидки» → «⋯» → «Обновить минимальные цены в Ozon».", size=12, color=muted))
+                                "«Цены и скидки» → «Мин. цены в Ozon».", size=12, color=muted))
         left = [n for n in notices if n["kind"] == "left"]
         if left:
             rows.append(ft.Text("Вышли из акций", size=14, weight=ft.FontWeight.W_700, color=ink))
@@ -5342,6 +5389,8 @@ def main(page: ft.Page) -> None:
         render_limit_panel()
 
     def limit_filter_action(action_id) -> None:
+        if action_id is not None:
+            show_actions_tab("limit")
         """Показать в панели только товары, которым доступна эта акция (None — все). Вызывается из календаря и легенды."""
         limit_state.update(action_filter=action_id, collapsed=False, shown=LIMIT_PAGE)
         render_limit_panel()
@@ -5361,9 +5410,11 @@ def main(page: ft.Page) -> None:
         articles = limit_articles()
         changed = limit_changed()
         busy = bool(limit_state["busy"])
+        # «Сбросить» и «Применить» появляются, только когда есть сдвинутые ползунки.
         apply_button = ft.Button(f"Применить в Ozon ({len(changed)})", icon=ft.Icons.SEND, bgcolor=PRIMARY, color="white",
-                                 disabled=not changed or busy, on_click=limit_confirm)
-        reset_button = ft.TextButton("Сбросить", disabled=busy or not changed, on_click=lambda _e: limit_set_all("reset"))
+                                 disabled=not changed or busy, visible=bool(changed), on_click=limit_confirm)
+        reset_button = ft.TextButton("Сбросить", disabled=busy or not changed, visible=bool(changed),
+                                     on_click=lambda _e: limit_set_all("reset"))
         changed_text = dtext(f"Изменённые ({len(changed)})", 12, "#FFFFFF" if limit_state["filter"] == "changed" else pal["ink"], ft.FontWeight.W_600)
         live = {"apply": apply_button, "reset": reset_button, "changed": changed_text}
         loaded = str(data.get("loaded") or "")
@@ -5378,26 +5429,33 @@ def main(page: ft.Page) -> None:
         collapsed = bool(limit_state["collapsed"])
         summary = f"{len(articles)} товаров" + (f" · изменено {len(changed)}" if changed else "") if articles else ""
         header = ft.Row([
-            ft.IconButton(icon=ft.Icons.EXPAND_MORE if collapsed else ft.Icons.EXPAND_LESS, icon_size=20,
-                          tooltip="Развернуть" if collapsed else "Свернуть", on_click=limit_toggle_collapsed),
             dtext("Предельная цена", 18, weight=ft.FontWeight.W_800),
             ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=pal["muted"], tooltip=help_text),
             dtext(summary, 12, pal["muted"]) if collapsed else ft.Container(),
         ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        presets = list(limit_price.ELASTICITY_PRESETS.items()) if limit_price else []
+        current_elasticity = limit_elasticity() if limit_price else None
+        current_title = next((title for value, title in presets if value == current_elasticity), "—")
+        elasticity_menu = ft.PopupMenuButton(
+            tooltip="Насколько продажи растут при снижении цены. Слабая: −10% цены ≈ +10% продаж; средняя — +20%; "
+                    "сильная — +30%. Влияет только на «Подобрать баланс» и «Лучший баланс».",
+            content=ft.Container(
+                padding=ft.Padding.symmetric(horizontal=12, vertical=8), border_radius=999, border=ft.Border.all(1, pal["border"]),
+                content=ft.Row([dtext("Реакция на цену:", 12, pal["muted"]), dtext(current_title, 12, pal["ink"], ft.FontWeight.W_600),
+                                ft.Icon(ft.Icons.EXPAND_MORE, size=16, color=pal["muted"])], spacing=4, tight=True),
+            ),
+            items=[ft.PopupMenuItem(content=ft.Text(f"{title.capitalize()} — продажи +{value * 10:g}% при −10% цены"),
+                                    checked=value == current_elasticity,
+                                    on_click=lambda _e, v=value: limit_set_elasticity(v)) for value, title in presets],
+        )
         toolbar = ft.Row([
-            ft.Button("Подобрать баланс", icon=ft.Icons.AUTO_FIX_HIGH, bgcolor=ACCENT, color="white", disabled=busy or not articles,
-                      tooltip="Каждому артикулу — цена между минимальной и желательной с наибольшей оценкой «прибыль с продажи × продажи»: "
-                              "продажи растут от бустинга и от более низкой цены. В Ozon ничего не отправляется до «Применить».",
-                      on_click=lambda _e: limit_set_all("auto")),
-            ft.Dropdown(label="Реакция покупателей на цену", width=230, dense=True, value=str(limit_elasticity()) if limit_price else None,
-                        options=[ft.dropdown.Option(str(value), f"{title} ({value:g})") for value, title in
-                                 (limit_price.ELASTICITY_PRESETS.items() if limit_price else [])],
-                        tooltip="Насколько продажи растут при снижении цены. Слабая (1): −10% цены ≈ +10% продаж; средняя (2) — +20%; "
-                                "сильная (3) — +30%. Влияет только на «Подобрать баланс» и «Лучший баланс».",
-                        on_select=limit_set_elasticity),
+            elasticity_menu,
+            ft.OutlinedButton("Подобрать баланс", icon=ft.Icons.AUTO_FIX_HIGH, disabled=busy or not articles,
+                              tooltip="Каждому артикулу — цена между минимальной и желательной с наибольшей оценкой «прибыль с продажи × продажи»: "
+                                      "продажи растут от бустинга и от более низкой цены. В Ozon ничего не отправляется до «Применить».",
+                              on_click=lambda _e: limit_set_all("auto")),
             reset_button,
             apply_button,
-            ft.IconButton(icon=ft.Icons.REFRESH, tooltip="Обновить из Ozon", disabled=busy, on_click=limit_load),
         ], spacing=8, run_spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
         toolbar.alignment = ft.MainAxisAlignment.END
         if collapsed:
@@ -5489,18 +5547,56 @@ def main(page: ft.Page) -> None:
             page.update(limit_panel)
     actions_calendar = ft.Container(padding=18, border_radius=18, data="preserve_excel_fill")
     auto_panel = ft.Container(padding=18, border_radius=18, data="preserve_excel_fill")
+    # Две длинные рабочие зоны — вкладками под календарём, а не одной лентой.
+    actions_tab = {"value": "limit"}
+    actions_tabs_row = ft.Row(spacing=8)
+
+    def render_actions_tabs() -> None:
+        pal = dash_pal()
+        items = []
+        for key, label in (("limit", "Предельная цена"), ("auto", "Автодобавление и защита")):
+            active = actions_tab["value"] == key
+            items.append(ft.Container(
+                padding=ft.Padding.symmetric(horizontal=16, vertical=8), border_radius=999, data="preserve_excel_fill",
+                bgcolor=pal["accent"] if active else None, border=None if active else ft.Border.all(1, pal["border"]),
+                on_click=lambda _e, k=key: show_actions_tab(k),
+                content=dtext(label, 13, "#FFFFFF" if active else pal["ink"], ft.FontWeight.W_700)))
+        actions_tabs_row.controls = items
+        limit_panel.visible = actions_tab["value"] == "limit"
+        auto_panel.visible = actions_tab["value"] == "auto"
+
+    def show_actions_tab(key: str) -> None:
+        actions_tab["value"] = key
+        render_actions_tabs()
+        if page.controls and host.controls and host.controls[0] is actions:
+            page.update(actions_tabs_row, limit_panel, auto_panel)
+
+    def actions_refresh_all(_e=None) -> None:
+        """Одна кнопка на раздел: календарь, предельная цена и автодобавление — заново из Ozon."""
+        calendar_load()
+        limit_load()
+        auto_load()
+
     actions = ft.Column(
         [
-            ft.Text("Акции", size=26, weight=ft.FontWeight.W_800, color=TEXT),
-            ft.Text("Предельная цена задаёт участие во всех акциях Ozon сразу: товар в акции, пока его цена не выше её порога.",
-                    size=13, color=MUTED),
+            ft.Row([
+                ft.Column([
+                    ft.Text("Акции", size=26, weight=ft.FontWeight.W_800, color=TEXT),
+                    ft.Text("Предельная цена задаёт участие во всех акциях Ozon сразу: товар в акции, пока его цена не выше её порога.",
+                            size=13, color=MUTED),
+                ], spacing=2, expand=True),
+                ft.Button("Обновить", icon=ft.Icons.SYNC, bgcolor=PRIMARY, color="white", on_click=actions_refresh_all,
+                          tooltip="Заново загрузить из Ozon календарь акций, пороги для ползунков и автодобавление"),
+            ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
             actions_calendar,
+            actions_tabs_row,
             limit_panel,
             auto_panel,
         ],
-        spacing=18,
+        spacing=14,
         horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
     )
+    render_actions_tabs()
 
     # Палитра графиков (справочная палитра dataviz: первые три слота проверены попарно для обеих тем).
     supply_zone_palette = {False: ["#2a78d6", "#eb6834", "#1baf7a"], True: ["#3987e5", "#d95926", "#199e70"]}
@@ -6791,8 +6887,9 @@ def main(page: ft.Page) -> None:
         warn = "#E0A15F" if dark else ACCENT
         legend_color = "#4f93ea" if dark else "#2a78d6"  # образец полосы в легенде; сами полосы — цветом акции
         week_line = "#2F363B" if dark else "#ECEEF3"
-        expanded = bool(calendar_state.get("expanded"))
-        label_width = 230 if expanded else 200
+        # Всегда компактный: строка на акцию, даты под названием, участники — во всплывающей подсказке полосы.
+        expanded = False
+        label_width = 250
         side_width = 150
         offset = int(calendar_state.get("offset") or 0)
         today = date.today()
@@ -6836,9 +6933,6 @@ def main(page: ft.Page) -> None:
             ft.IconButton(ft.Icons.CHEVRON_LEFT, tooltip="Неделя назад", icon_size=18, on_click=lambda _e: calendar_shift(-7)),
             ft.TextButton("Сегодня", on_click=lambda _e: calendar_shift(None), disabled=offset == 0),
             ft.IconButton(ft.Icons.CHEVRON_RIGHT, tooltip="Неделя вперёд", icon_size=18, on_click=lambda _e: calendar_shift(7)),
-            ft.IconButton(ft.Icons.REFRESH, tooltip="Обновить акции", icon_size=18, on_click=calendar_load, disabled=bool(calendar_state["busy"])),
-            ft.TextButton("Свернуть" if expanded else "Подробнее", icon=ft.Icons.EXPAND_LESS if expanded else ft.Icons.EXPAND_MORE,
-                          on_click=lambda _e: calendar_toggle()),
         ], spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER)]
         if calendar_state["busy"] and not data:
             controls.append(ft.Row([ft.ProgressRing(width=18, height=18, stroke_width=2.4), ads_text("Загружаю акции и участников…", 12, pal["muted"])], spacing=10))
@@ -6882,7 +6976,12 @@ def main(page: ft.Page) -> None:
                     height=bar_height, border_radius=bar_height // 2, padding=ft.Padding.symmetric(horizontal=8), alignment=ft.Alignment(-1, 0),
                     bgcolor=color if participating else pal["soft"], border=None if participating else ft.Border.all(1.5, color),
                     data="preserve_excel_fill",
-                    tooltip=f"{action['name']}\n{first:%d.%m.%Y} — {last:%d.%m.%Y}\nУчаствует {participating}, можно добавить ещё {action['can_add']}",
+                    tooltip=f"{action['name']}\n{first:%d.%m.%Y} — {last:%d.%m.%Y}\nУчаствует {participating}, можно добавить ещё {action['can_add']}"
+                            + ("".join(f"\n  {item['offer_id']} · {item['action_price']:,.0f} ₽".replace(",", " ")
+                                       + (f" · бустинг {item['boost']:g}%" if item.get("boost") is not None else "")
+                                       for item in action["participants"][:20])
+                               + (f"\n  … и ещё {len(action['participants']) - 20}" if len(action["participants"]) > 20 else "")
+                               if action["participants"] else ""),
                     content=ads_text(label, 10, "#FFFFFF" if participating else pal["muted"], ft.FontWeight.W_700,
                                      max_lines=1, overflow=ft.TextOverflow.ELLIPSIS) if inside else None,
                 )
@@ -6909,11 +7008,10 @@ def main(page: ft.Page) -> None:
                                 ft.FontWeight.W_700, max_lines=2 if expanded else 1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
                 label_parts: list[ft.Control] = [ft.Row([
                     ft.Container(width=10, height=10, border_radius=5, bgcolor=color, data="preserve_excel_fill"), name], spacing=6)]
-                if expanded:
-                    upcoming = sorted(d for d in auto_dates if d >= today)
-                    label_parts.append(ads_text(f"{first:%d.%m} — {last:%d.%m.%Y} · можно ещё {action['can_add']}", 10, pal["muted"]))
-                    if upcoming:
-                        label_parts.append(ads_text("● Ozon добавит сам: " + ", ".join(f"{d:%d.%m}" for d in upcoming), 10, warn))
+                upcoming = sorted(d for d in auto_dates if d >= today)
+                label_parts.append(ft.Container(padding=ft.Padding.only(left=16), content=ads_text(
+                    f"{first:%d.%m} — {last:%d.%m}" + (f" · автодобавление {upcoming[0]:%d.%m}" if upcoming else ""),
+                    10, warn if upcoming else pal["muted"], max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)))
                 row = ft.Container(
                     border_radius=8, bgcolor=pal["soft"] if filtered else None, data="preserve_excel_fill",
                     padding=ft.Padding.symmetric(vertical=2),
@@ -6934,14 +7032,14 @@ def main(page: ft.Page) -> None:
                                                  content=ft.Row(chips, wrap=True, spacing=4, run_spacing=4)))
             if not shown:
                 controls.append(ads_text("В эти дни акций нет — пролистайте назад или вперёд.", 12, pal["muted"]))
-            if expanded:
+            if data["actions"]:
                 controls.append(ft.Row([
                     ft.Container(width=14, height=8, border_radius=4, bgcolor=legend_color, data="preserve_excel_fill"), ads_text("ваши товары участвуют", 10, pal["muted"]),
                     ft.Container(width=14, height=8, border_radius=4, bgcolor=pal["soft"], border=ft.Border.all(1.5, legend_color), data="preserve_excel_fill"),
                     ads_text("не участвуют", 10, pal["muted"]),
                     ft.Container(width=7, height=7, border_radius=4, bgcolor=warn, data="preserve_excel_fill"), ads_text("автодобавление Ozon", 10, pal["muted"]),
                     ft.Container(width=2, height=10, bgcolor=today_color, data="preserve_excel_fill"), ads_text("сегодня", 10, pal["muted"]),
-                    ads_text(f"· обновлено {data['loaded'][11:16]}", 10, pal["muted"]),
+                    ads_text(f"· наведите на полосу — участники и цены · обновлено {data['loaded'][11:16]}", 10, pal["muted"]),
                 ], spacing=6, wrap=True))
         actions_calendar.content = ft.Column(controls, spacing=4 if not expanded else 6)
         actions_calendar.padding = ft.Padding.symmetric(horizontal=16, vertical=10)
@@ -6963,10 +7061,10 @@ def main(page: ft.Page) -> None:
                          "Ozon перестанет сам добавлять эти товары в акции. Уже добавленные останутся — их убирайте в акциях. "
                          "Срока у отключения нет; программа будет сверять его с Ozon и предупредит, если Ozon включит обратно."),
         "auto_add_on": ("Включить автодобавление", "Ozon снова сможет сам добавлять эти товары в акции."),
-        "min_price_on": ("Учитывать минимальную цену",
+        "min_price_on": ("Включить защиту",
                          "Ozon не будет добавлять товары в акции ниже минимальной цены. Учёт работает до сброса таймера — "
                          "дату окончания программа покажет после применения. Нужна заданная минимальная цена."),
-        "timer_update": ("Продлить таймер",
+        "timer_update": ("Продлить защиту",
                          "Подтверждаем Ozon, что минимальная цена актуальна: учёт минимальной цены продлится ещё на период. "
                          "Цены не меняются, переносится только дата сброса."),
     }
@@ -7080,14 +7178,10 @@ def main(page: ft.Page) -> None:
         data = auto_state.get("data") or {}
         rows_all = list(data.get("rows") or [])
         selected = auto_state["selected"]
-        header = ft.Row([
-            dtext("Автодобавление в акции и минимальная цена", 16, weight=ft.FontWeight.W_800),
-            ft.TextButton("Обновить", icon=ft.Icons.REFRESH, on_click=auto_load, disabled=bool(auto_state["busy"])),
-        ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         controls: list[ft.Control] = [
-            header,
-            dtext("Автодобавление — Ozon сам ставит товар в акции. Учёт минимальной цены — Ozon не ставит товар в акцию ниже неё, "
-                  "но только до сброса таймера; «Продлить таймер» переносит сброс.", 12, pal["muted"]),
+            dtext("Автодобавление и защита минимальной цены", 18, weight=ft.FontWeight.W_800),
+            dtext("Автодобавление — Ozon сам ставит товар в акции. Защита — Ozon не ставит товар в акцию дешевле минимальной цены; "
+                  "действует 30 дней, потом её продлевают.", 12, pal["muted"]),
         ]
         if auto_actions is None:
             controls.append(dtext("Модуль автоакций не загрузился.", 13, pal["bad"]))
@@ -7100,12 +7194,13 @@ def main(page: ft.Page) -> None:
             reverted = [r for r in rows_all if r["reverted_by_ozon"]]
             summary = [
                 f"автодобавление включено у {sum(1 for r in rows_all if r['auto_add'])} из {len(rows_all)}",
-                f"учёт минимальной цены — у {sum(1 for r in rows_all if r['min_price_on'])}",
+                f"защита — у {sum(1 for r in rows_all if r['min_price_on'])}",
             ]
             controls.append(dtext(" · ".join(summary), 13))
             if soon:
                 first = min(soon, key=lambda r: r["hours_left"])
-                controls.append(dtext(f"⚠ У {len(soon)} товаров учёт минимальной цены сбросится в ближайшие 3 дня "
+                goods = "товара" if len(soon) % 10 == 1 and len(soon) % 100 != 11 else "товаров"
+                controls.append(dtext(f"⚠ У {len(soon)} {goods} защита минимальной цены закончится в ближайшие 3 дня "
                                       f"(первый — через {auto_left_text(first['hours_left'])}).", 13, pal["warn"], ft.FontWeight.W_600))
             if reverted:
                 controls.append(dtext("⚠ Ozon сам включил обратно автодобавление: " + ", ".join(r["offer_id"] for r in reverted), 13, pal["bad"], ft.FontWeight.W_600))
@@ -7121,17 +7216,25 @@ def main(page: ft.Page) -> None:
             controls.append(ft.Row([
                 chip("Все", mode == "all", lambda _e: auto_set_filter("all")),
                 chip("Автодобавление вкл.", mode == "auto_add_on", lambda _e: auto_set_filter("auto_add_on")),
-                chip("Сброс ≤ 3 дн.", mode == "soon", lambda _e: auto_set_filter("soon")),
-                chip("Учёт мин. цены выкл.", mode == "min_off", lambda _e: auto_set_filter("min_off")),
-                ft.Container(width=12),
-                ft.TextButton("Отметить все видимые", on_click=lambda _e: auto_select({r["product_id"] for r in visible})),
-                ft.TextButton("Снять отметки", on_click=lambda _e: auto_select(set()), disabled=not selected),
+                chip("Защита кончается ≤ 3 дн.", mode == "soon", lambda _e: auto_set_filter("soon")),
+                chip("Без защиты", mode == "min_off", lambda _e: auto_set_filter("min_off")),
             ], spacing=8, run_spacing=8, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER))
-            controls.append(ft.Row([
-                ft.Button(f"{AUTO_ACTIONS[key][0]}" + (f" ({len(selected)})" if selected else ""), bgcolor=color, color="white",
-                          disabled=not selected or bool(auto_state["busy"]), on_click=lambda _e, k=key: auto_confirm(k))
-                for key, color in (("auto_add_off", DANGER), ("auto_add_on", PRIMARY), ("min_price_on", PRIMARY), ("timer_update", ACCENT))
-            ], spacing=8, run_spacing=8, wrap=True))
+            # Действия — только когда что-то отмечено: строка выбора над таблицей.
+            if selected:
+                busy_auto = bool(auto_state["busy"])
+                controls.append(ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=14, vertical=8), border_radius=14, data="preserve_excel_fill",
+                    bgcolor=semantic_surface("info", dark=current_dark["value"]),
+                    content=ft.Row([
+                        dtext(f"Выбрано: {len(selected)}", 13, pal["ink"], ft.FontWeight.W_700),
+                        ft.Row([*[ft.TextButton(AUTO_ACTIONS[key][0], disabled=busy_auto, on_click=lambda _e, k=key: auto_confirm(k),
+                                        style=ft.ButtonStyle(color=DANGER) if key == "auto_add_off" else None)
+                          for key in ("auto_add_on", "auto_add_off", "min_price_on", "timer_update")],
+                            ft.IconButton(ft.Icons.CLOSE, icon_size=18, tooltip="Снять отметки", on_click=lambda _e: auto_select(set())),
+                        ], spacing=2, wrap=True, expand=True, alignment=ft.MainAxisAlignment.END,
+                           vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ))
 
             def badge(on: bool | None, yes: str = "вкл", no: str = "выкл") -> ft.Control:
                 color = pal["good"] if on else pal["muted"]
@@ -7139,12 +7242,17 @@ def main(page: ft.Page) -> None:
                                dtext(yes if on else (no if on is not None else "—"), 12, None if on else pal["muted"])], spacing=6, tight=True)
 
             columns = [("", 1), ("Артикул", 2), ("Цена", 2), ("Мин. цена в Ozon", 2), ("Автодобавление", 3),
-                       ("Учёт мин. цены", 5), ("Заметка", 5)]
+                       ("Защита до", 5), ("Заметка", 5)]
 
             def cell(content: ft.Control, weight: int) -> ft.Control:
                 return ft.Container(expand=weight, alignment=ft.Alignment(-1, 0), content=content)
 
-            table: list[ft.Control] = [ft.Row([cell(dtext(name, 12, pal["muted"], ft.FontWeight.W_600), w) for name, w in columns], spacing=10)]
+            visible_ids = {r["product_id"] for r in visible}
+            all_marked = bool(visible_ids) and visible_ids <= selected
+            select_all = ft.Checkbox(value=all_marked, tooltip="Отметить все видимые" if not all_marked else "Снять отметки",
+                                     on_change=lambda _e: auto_select(set() if all_marked else selected | visible_ids))
+            table: list[ft.Control] = [ft.Row([cell(select_all, 1)] + [cell(dtext(name, 12, pal["muted"], ft.FontWeight.W_600), w)
+                                                                      for name, w in columns[1:]], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)]
             for row in visible:
                 def toggle(e: ft.ControlEvent, pid=row["product_id"]) -> None:
                     if e.control.value:
@@ -7166,7 +7274,7 @@ def main(page: ft.Page) -> None:
                 elif row["auto_add_changed_at"] and row["auto_add"] is False:
                     notes.append((f"отключено {row['auto_add_changed_at'][8:10]}.{row['auto_add_changed_at'][5:7]}", pal["muted"]))
                 if row["min_price_on"] and not row["min_price"]:
-                    notes.append(("мин. цена в Ozon не задана — учитывать нечего", pal["warn"]))
+                    notes.append(("мин. цена в Ozon не задана — защищать нечего", pal["warn"]))
                 table.append(ft.Container(
                     padding=ft.Padding.symmetric(vertical=4), data="preserve_excel_fill",
                     border=ft.Border.only(top=ft.BorderSide(1, pal["separator"])),
@@ -8638,6 +8746,7 @@ def main(page: ft.Page) -> None:
         if is_ozon and views[selected_index] is analysis_view:
             render_analysis_view(push_update=False)
         if is_ozon and views[selected_index] is actions:
+            render_actions_tabs()
             render_limit_panel(push_update=False)
             render_actions_calendar(push_update=False)
             render_auto_panel(push_update=False)
@@ -8904,12 +9013,14 @@ def main(page: ft.Page) -> None:
         render_analysis_view(push_update=False)
         render_actions_calendar(push_update=False)
         render_dashboard(push_update=False)
+        render_chart_controls()  # кнопки графика «Динамика» хранят цвета темы, в которой нарисованы
         render_abc_view(push_update=False)
         render_wb_supply_results(push_update=False)
         wb_prices_view.render(push_update=False)
         wb_promotions_view.render(push_update=False)
         render_auto_panel(push_update=False)
         render_limit_panel(push_update=False)
+        render_actions_tabs()
         render_stock_view(push_update=False)
         style_store_tabs()
         set_status(state.value, status_detail.value, status_tone["value"], busy=spin.visible, cancellable=cancel_button.visible,

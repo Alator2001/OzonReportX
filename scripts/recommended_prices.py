@@ -505,6 +505,9 @@ def get_sales_commission_rates(offer_ids: List[str]) -> Dict[str, float]:
         from report_http import ReportSession
 
     rates: Dict[str, float] = {}
+    # costs.xlsx после первого сохранения хранит артикулы числами («1101.0»): Ozon такой offer_id не находит,
+    # и расчёт молча уходил на среднюю комиссию из отчёта. Отправляем артикулы в том виде, как они в Ozon.
+    offer_ids = list(dict.fromkeys(_normalize_offer_id(str(o)) for o in offer_ids if str(o).strip()))
     url = "https://api-seller.ozon.ru/v5/product/info/prices"
     session = ReportSession(max_retries=3, max_wait=60)
     try:
@@ -1106,10 +1109,17 @@ class CostStructure:
     - логистика — рубли за штуку: при росте цены доставка не дорожает.
     Логистика артикула — его среднее за месяц, если доставок хотя бы две; иначе среднее его серии
     (первые две цифры артикула), если по серии хотя бы три доставки; иначе среднее по магазину.
+    К ней прибавляется доля расходов на отменённые заказы — по серии (одна серия — один размер товара,
+    отменяют её примерно одинаково), а если в серии мало доставок — по магазину. У отдельного артикула
+    продаж за месяц мало, и пара случайных отмен сильно меняла его рентабельность.
+    logistics_avg — средняя по магазину уже с отменами.
     """
 
-    def __init__(self, commission_rate: float, logistics_avg: float, logistics_by_article: Dict[str, Tuple[float, int]], report_name: str = ""):
+    def __init__(self, commission_rate: float, logistics_avg: float, logistics_by_article: Dict[str, Tuple[float, int]], report_name: str = "",
+                 cancel_by_group: Optional[Dict[str, Tuple[float, int]]] = None, cancel_avg: float = 0.0):
         self.commission_rate = commission_rate
+        self.cancel_by_group = cancel_by_group or {}  # серия -> (рубли отмен на проданную штуку, доставок в серии)
+        self.cancel_avg = cancel_avg                  # рубли отмен на проданную штуку по магазину
         self.logistics_avg = logistics_avg
         self.logistics_by_article = logistics_by_article
         self.report_name = report_name
@@ -1152,12 +1162,20 @@ class CostStructure:
     def logistics_source(self, article: Optional[str]) -> Tuple[float, str]:
         """Логистика в рублях за штуку и откуда она взята: «артикул», «серия» или «магазин»."""
         own = self.logistics_by_article.get(_normalize_offer_id(str(article))) if article else None
+        cancel = self.cancel_for(article)
         if own and own[1] >= LOGISTICS_MIN_SHIPMENTS:
-            return own[0], "артикул"
+            return own[0] + cancel, "артикул"
         group = self.logistics_by_group.get(logistics_group(article) or "")
         if group and group[1] >= LOGISTICS_MIN_GROUP_SHIPMENTS:
-            return group[0], "серия"
+            return group[0] + cancel, "серия"
         return self.logistics_avg, "магазин"
+
+    def cancel_for(self, article: Optional[str]) -> float:
+        """Рубли на отменённые заказы в расчёте на проданную штуку: по серии, если в ней хватает доставок, иначе по магазину."""
+        group = self.cancel_by_group.get(logistics_group(article) or "") if article else None
+        if group and group[1] >= LOGISTICS_MIN_GROUP_SHIPMENTS:
+            return group[0]
+        return self.cancel_avg
 
     def logistics_for(self, article: Optional[str]) -> float:
         """Логистика в рублях за штуку для артикула."""
@@ -1175,6 +1193,10 @@ def load_cost_structure(report_path: Path) -> CostStructure:
     """
     Читает из листа «Заказы» месячного отчёта комиссию Ozon (Q15, %) и логистику по строкам заказов
     в рублях, считает среднюю логистику за штуку по магазину и по каждому артикулу.
+
+    В логистику на штуку входят и расходы по отменённым заказам: Ozon берёт за доставку и возврат
+    отменённого после отправки заказа (в 11–12.2026 — в среднем 188 ₽ за заказ), а продажи нет. Эти рубли
+    делятся на проданные штуки всей серии (см. CostStructure) — каждая продажа несёт свою долю потерь на отменах.
     """
     with ExitStack() as books:
         if not report_path.exists():
@@ -1209,11 +1231,21 @@ def load_cost_structure(report_path: Path) -> CostStructure:
         except ValueError:
             raise ValueError(f"В листе «{ORDER_SHEET}» нет колонок «Артикул», «Количество шт.» или «{LOGISTICS_COLUMN}».")
 
+        status_idx = header.index("Статус") if "Статус" in header else None
+        amount_idx = header.index("Сумма начисления") if "Сумма начисления" in header else None
+        cancelled: Dict[str, float] = {}  # артикул -> рубли, которые Ozon взял за отменённые заказы
         totals: Dict[str, List[float]] = {}  # артикул -> [рубли логистики, штуки, доставки]
         for row in ws.iter_rows(min_row=2, values_only=True):
             if len(row) <= max(article_idx, qty_idx, logistics_idx):
                 continue
             article = _artikul_normalize(row[article_idx])
+            if (article and status_idx is not None and amount_idx is not None and len(row) > max(status_idx, amount_idx)
+                    and str(row[status_idx] or "").strip().lower() == "cancelled"):
+                charged = to_float(row[amount_idx])
+                if charged:
+                    key = _normalize_offer_id(article)
+                    cancelled[key] = cancelled.get(key, 0.0) - charged  # начисление со знаком минус — расход
+                continue
             logistics = to_float(row[logistics_idx])
             qty = to_float(row[qty_idx]) or 0
             if not article or logistics is None or qty <= 0:
@@ -1225,6 +1257,21 @@ def load_cost_structure(report_path: Path) -> CostStructure:
 
         total_rub = sum(v[0] for v in totals.values())
         total_units = sum(v[1] for v in totals.values())
+        # Отмены — по сериям: рубли отмен серии делим на проданные штуки серии (компенсации не дают минуса).
+        group_units: Dict[str, List[float]] = {}
+        for article, (_rub, units, count) in totals.items():
+            entry = group_units.setdefault(logistics_group(article) or "", [0.0, 0])
+            entry[0] += units
+            entry[1] += count
+        group_cancel: Dict[str, float] = {}
+        for article, rub in cancelled.items():
+            group_cancel[logistics_group(article) or ""] = group_cancel.get(logistics_group(article) or "", 0.0) + rub
+        cancel_by_group = {g: (max(rub, 0.0) / group_units[g][0], int(group_units[g][1]))
+                           for g, rub in group_cancel.items() if g and g in group_units and group_units[g][0]}
+        for g, (units, count) in group_units.items():
+            if g and g not in cancel_by_group and units:
+                cancel_by_group[g] = (0.0, int(count))  # в серии отмен не было
+        cancel_avg = max(sum(cancelled.values()), 0.0) / total_units if total_units else 0.0
         if commission_pct < 1 or total_units <= 0:
             raise ValueError(
                 f"\n❌ ОШИБКА: Не удалось прочитать комиссию и логистику из отчёта.\n"
@@ -1233,7 +1280,8 @@ def load_cost_structure(report_path: Path) -> CostStructure:
                 f"   РЕШЕНИЕ: Сформируйте месячный отчёт за «{report_path.stem}» заново и повторите расчёт цен.\n"
             )
         by_article = {article: (rub / units, int(count)) for article, (rub, units, count) in totals.items()}
-        return CostStructure(commission_pct / 100.0, total_rub / total_units, by_article, report_path.stem)
+        return CostStructure(commission_pct / 100.0, total_rub / total_units + cancel_avg, by_article, report_path.stem,
+                             cancel_by_group=cancel_by_group, cancel_avg=cancel_avg)
 
 
 def load_costs_df(costs_path: Path) -> pd.DataFrame:

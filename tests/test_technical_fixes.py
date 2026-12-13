@@ -281,11 +281,17 @@ class OfflineTests(unittest.TestCase):
 
     def test_price_update_failure_returns_error_to_launcher(self):
         frame = pd.DataFrame({"Артикул": [1], update_prices.COL_MIN_PRICE: [100]})
+        ozon = [{"product_id": 7, "offer_id": "1", "price": {"price": "200", "old_price": "0", "min_price": "90"}}]
+
+        def post(path, payload, attempts=3):
+            if path == "/v1/product/import/prices":
+                return {"result": [{"product_id": 7, "offer_id": "1", "updated": False, "errors": [{"message": "rejected"}]}]}
+            return {}
+
         with patch.object(update_prices, "load_costs_df", return_value=(frame, "Артикул")), \
-                patch.object(update_prices, "get_current_prices_from_ozon", return_value={"1": 200}), \
-                patch.object(update_prices, "update_min_prices_on_ozon", return_value={"result": [
-                    {"offer_id": "1", "updated": False, "errors": [{"message": "rejected"}]},
-                ]}):
+                patch.object(update_prices.aa, "load_prices", return_value=ozon), \
+                patch.object(update_prices.aa, "_post", side_effect=post), \
+                patch("time.sleep"):
             with self.assertRaises(RuntimeError):
                 update_prices.run(self.directory)
 

@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import flet as ft  # noqa: E402
 
 import app_flet  # noqa: E402
-from scripts import limit_price, stock_overview  # noqa: E402
+from scripts import auto_actions, limit_price, stock_overview  # noqa: E402
 
 TODAY = date.today()
 
@@ -87,6 +87,46 @@ def fake_discount_plan(_root):
             "decline_tasks": [i["decline_payload"] for i in items if i["recommended_action"] == "decline"]}
 
 
+def fake_calendar(_root):
+    """Те же четыре акции, что и у ползунков, — на шкале календаря."""
+    from datetime import datetime
+    day = lambda n: (TODAY + timedelta(days=n)).isoformat()
+    offers = [f"21{n:02d}" for n in range(1, 13)]
+    members = lambda ids, cut: [{"offer_id": o, "price": 1000.0, "action_price": round(1000 * (1 - cut)), "discount": cut,
+                                 "boost": 15.0} for o in ids]
+    actions = [
+        {"id": "1", "name": "Новогодний бустинг", "type": "STOCK_DISCOUNT", "fixed_boost": 55.0, "start": day(-20), "end": day(18),
+         "auto_add_dates": [day(3)], "freeze_date": None, "can_add": 4, "participating": 8, "error": None,
+         "participants": members(offers[:8], 0.05)},
+        {"id": "2", "name": "Эластичный бустинг", "type": "ELASTIC_BOOSTING", "fixed_boost": None, "start": day(-20), "end": day(40),
+         "auto_add_dates": [], "freeze_date": None, "can_add": 0, "participating": 12, "error": None,
+         "participants": members(offers, 0.0)},
+        {"id": "3", "name": "Распродажа 12.12", "type": "STOCK_DISCOUNT", "fixed_boost": 30.0, "start": day(-1), "end": day(1),
+         "auto_add_dates": [], "freeze_date": None, "can_add": 12, "participating": 0, "error": None, "participants": []},
+        {"id": "4", "name": "Новогодний супербустинг", "type": "STOCK_DISCOUNT", "fixed_boost": 65.0, "start": day(4), "end": day(24),
+         "auto_add_dates": [day(2)], "freeze_date": None, "can_add": 12, "participating": 0, "error": None, "participants": []},
+    ]
+    return {"loaded": datetime.now().isoformat(timespec="seconds"), "actions": actions}
+
+
+def fake_auto_state(_root):
+    from datetime import datetime, timezone
+    from recommended_prices import load_costs_df
+
+    df, key_col, _ = load_costs_df(DEMO / "costs.xlsx")
+    now = datetime.now(timezone.utc)
+    rows = []
+    for n, (_i, row) in enumerate(df.iterrows()):
+        offer = str(row[key_col]).split(".")[0]
+        on = n % 4 != 3
+        hours = 40.0 if n == 1 else 24 * (12 + n)
+        rows.append({"product_id": 100 + n, "offer_id": offer, "price": float(row["Текущая цена на Ozon"]), "old_price": None,
+                     "min_price": float(row["Минимальная цена продажи"]), "auto_add": n % 3 == 0, "min_price_on": on,
+                     "expires_at": (now + timedelta(hours=hours)).isoformat() if on else None,
+                     "hours_left": hours if on else None, "auto_add_changed_at": None, "reverted_by_ozon": False})
+    return {"loaded": datetime.now().isoformat(timespec="seconds"), "rows": rows}
+
+
 def fake_ozon_stock(root, today):
     stock = {"2101": 64, "2102": 18, "2103": 120, "2104": 9, "2105": 11, "2106": 26, "2107": 0, "2108": 37,
              "2109": 52, "2110": 70, "2111": 14, "2112": 140}
@@ -116,6 +156,8 @@ def main() -> None:
     app_flet.process_discount_request_item = lambda item, action: {"ok": True, "message": "Демо: заявка обработана."}
     app_flet.process_discount_request_plan = lambda plan: {"ok": True, "message": "Демо: заявки обработаны."}
     limit_price.load_board = fake_board
+    app_flet.load_actions_calendar = fake_calendar
+    auto_actions.load_state = fake_auto_state
     stock_overview.load_ozon = fake_ozon_stock
     stock_overview.load_wb = fake_wb_stock
     if args.native:

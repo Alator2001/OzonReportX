@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Обновление минимальных цен товаров на Ozon.
-Читает минимальные цены из costs.xlsx и обновляет их на Ozon через API v1/product/import/prices.
+Минимальные цены товаров в Ozon: из costs.xlsx в поле min_price и «Учитывать минимальную цену при автодобавлении
+в акции» (min_price_for_auto_actions_enabled), с продлением учёта на 30 дней и проверкой по данным Ozon.
 """
 
 import os
 import sys
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 
 import pandas as pd
 try:
@@ -18,12 +18,15 @@ try:
     from scripts.file_io import read_costs_dataframe
 except ModuleNotFoundError:
     from file_io import read_costs_dataframe
-import requests
 from dotenv import load_dotenv
 try:
     from scripts.app_paths import DATA_ROOT, ENV_FILE
 except ModuleNotFoundError:
     from app_paths import DATA_ROOT, ENV_FILE
+try:
+    from scripts import auto_actions as aa
+except ModuleNotFoundError:
+    import auto_actions as aa
 
 # Загружаем переменные окружения для API Ozon
 load_dotenv(ENV_FILE)
@@ -83,336 +86,127 @@ def load_costs_df(costs_path: Path) -> tuple[pd.DataFrame, str]:
     return df, key_col
 
 
-def get_current_prices_from_ozon(offer_ids: List[str]) -> Dict[str, Optional[float]]:
+def _send_min_prices(entries: List[Dict[str, Any]], rows_by_pid: Dict[int, Dict[str, Any]]) -> Dict[int, str]:
     """
-    Получает текущие цены продажи товаров с Ozon по их offer_id (артикулам).
-    Использует API v5/product/info/prices.
-    Возвращает словарь {offer_id: цена}.
+    /v1/product/import/prices: минимальная цена и «учитывать её при автодобавлении в акции».
+    В запросе всегда идут и текущие price / old_price (те же значения, что только что прочитаны, — цена не меняется):
+    без них Ozon сверяет минимальную цену не с ценой товара и отвечает «MinPrice must be less or equals than Price»
+    даже при min_price = price (так было 13.12.2026 у всех 55 товаров). Возвращает {product_id: ошибка}.
     """
-    if not OZON_CLIENT_ID or not OZON_API_KEY:
-        return {}
-    
-    if not offer_ids:
-        return {}
-    
-    # Нормализуем артикулы
-    normalized_offer_ids = []
-    for oid in offer_ids:
-        normalized = _normalize_offer_id(oid)
-        if normalized:
-            normalized_offer_ids.append(normalized)
-    
-    if not normalized_offer_ids:
-        return {}
-    
-    url = "https://api-seller.ozon.ru/v5/product/info/prices"
-    prices_map = {}
-    batch_size = 100
-    
-    # Разбиваем на батчи по 100 артикулов
-    for i in range(0, len(normalized_offer_ids), batch_size):
-        batch = normalized_offer_ids[i:i + batch_size]
-        
-        cursor = ""
-        has_more = True
-        
-        while has_more:
-            payload = {
-                "cursor": cursor,
-                "filter": {
-                    "offer_id": batch,
-                    "visibility": "ALL"
-                },
-                "limit": 100
-            }
-            
-            try:
-                response = requests.post(url, headers=OZON_HEADERS, json=payload, timeout=30)
-                response.raise_for_status()
-                data = response.json()
-                
-                items = data.get("items", [])
-                cursor = data.get("cursor", "")
-                
-                if len(items) == 0:
-                    break
-                
-                for item in items:
-                    offer_id_raw = item.get("offer_id", "")
-                    offer_id_normalized = _normalize_offer_id(str(offer_id_raw)) if offer_id_raw else None
-                    
-                    price = None
-                    price_obj = item.get("price", {})
-                    
-                    if isinstance(price_obj, dict):
-                        if "price" in price_obj:
-                            try:
-                                price = float(price_obj["price"])
-                            except (TypeError, ValueError):
-                                pass
-                        
-                        if price is None and "old_price" in price_obj:
-                            try:
-                                price = float(price_obj["old_price"])
-                            except (TypeError, ValueError):
-                                pass
-                    else:
-                        try:
-                            price = float(price_obj)
-                        except (TypeError, ValueError):
-                            pass
-                    
-                    if offer_id_normalized and price is not None:
-                        # Сохраняем по нормализованному ключу
-                        prices_map[offer_id_normalized] = price
-                        # Также сохраняем по исходным артикулам для сопоставления
-                        for orig_oid in offer_ids:
-                            if _normalize_offer_id(orig_oid) == offer_id_normalized:
-                                prices_map[orig_oid] = price
-                                break
-                
-                has_more = bool(cursor) and len(items) >= 100
-                    
-            except requests.exceptions.RequestException as e:
-                print(f"⚠️ Ошибка при запросе цен для батча: {e}")
-                break
-    
-    return prices_map
+    def send(batch: List[Dict[str, Any]], with_prices: bool) -> Dict[int, str]:
+        prices = []
+        for entry in batch:
+            item = dict(entry)
+            if with_prices:
+                row = rows_by_pid.get(entry["product_id"]) or {}
+                if row.get("price") is not None:
+                    item["price"] = f"{row['price']:g}"
+                item["old_price"] = f"{row['old_price']:g}" if row.get("old_price") is not None else "0"
+            prices.append(item)
+        errors: Dict[int, str] = {}
+        for start in range(0, len(prices), 1000):
+            body = aa._post("/v1/product/import/prices", {"prices": prices[start:start + 1000]})
+            for result in body.get("result") or []:
+                if not result.get("updated"):
+                    messages = "; ".join(str(e.get("message") or e.get("code")) for e in result.get("errors") or [])
+                    errors[int(result.get("product_id") or 0)] = messages or "Ozon не применил минимальную цену"
+        return errors
 
-
-def update_min_prices_on_ozon(updates: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """
-    Обновляет минимальные цены товаров на Ozon через API v1/product/import/prices.
-    
-    Args:
-        updates: Список словарей с данными для обновления:
-            [{"offer_id": "1101", "min_price": "1500"}, ...]
-    
-    Returns:
-        Результат обновления от API.
-    """
-    if not OZON_CLIENT_ID or not OZON_API_KEY:
-        raise RuntimeError("OZON_CLIENT_ID или OZON_API_KEY не настроены. Укажите их в .env файле.")
-    
-    if not updates:
-        return {"result": {"task_id": None}, "errors": []}
-    
-    url = "https://api-seller.ozon.ru/v1/product/import/prices"
-    
-    payload = {
-        "prices": updates
-    }
-    
-    try:
-        response = requests.post(url, headers=OZON_HEADERS, json=payload, timeout=30)
-        response.raise_for_status()
-        data = response.json()
-        # API может вернуть результат в разных форматах
-        # Если это словарь - возвращаем как есть, если список - оборачиваем
-        if isinstance(data, list):
-            return {"result": data, "errors": []}
-        return data
-    except requests.exceptions.RequestException as e:
-        if hasattr(e, 'response') and e.response is not None:
-            try:
-                error_data = e.response.json()
-                raise RuntimeError(f"Ошибка API Ozon: {error_data}")
-            except:
-                raise RuntimeError(f"Ошибка API Ozon: {e.response.text}")
-        raise RuntimeError(f"Ошибка при обновлении цен: {e}")
+    return send(entries, with_prices=True)
 
 
 @locked_costs
 def run(repo_root: Path) -> None:
-    """Основная функция обновления цен."""
+    """
+    Отправляет в Ozon минимальные цены из costs.xlsx так, чтобы Ozon не добавлял товар в акции дешевле:
+    1. «Минимальная цена продажи» → поле min_price товара. Ozon не принимает минимальную цену выше цены продажи,
+       поэтому у товаров, чья цена уже ниже нашей минимальной, отправляется текущая цена — хотя бы её Ozon
+       не опустит (о таких товарах — отдельный список: им нужно поднять цену).
+    2. В том же запросе min_price_for_auto_actions_enabled = true — «Учитывать минимальную цену при автодобавлении
+       в акции». Без этого флага минимальная цена при автодобавлении не работает.
+    3. /v1/product/action/timer/update — учёт действует 30 дней с момента продления; продлеваем сразу.
+    4. Перечитываем Ozon и проверяем по факту: минимальная цена та, что отправили, учёт включён.
+    """
+    import time
+
     costs_path = repo_root / COSTS_FILENAME
-    
-    print("📊 Загрузка данных из costs.xlsx...")
+    print("📊 Минимальные цены из costs.xlsx...")
     df, key_col = load_costs_df(costs_path)
-    
-    # Фильтруем только строки с заполненными артикулами и минимальными ценами
-    updates = []
-    skipped = []
-    
+    wanted: Dict[str, int] = {}
     for _, row in df.iterrows():
         art = _artikul_normalize(row.get(key_col))
-        min_price = row.get(COL_MIN_PRICE)
-        
-        if not art:
-            skipped.append("пустой артикул")
-            continue
-        
-        if pd.isna(min_price) or min_price is None:
-            skipped.append(f"артикул {art} - нет минимальной цены")
-            continue
-        
         try:
-            min_price_val = float(min_price)
-            if min_price_val <= 0:
-                skipped.append(f"артикул {art} - некорректная цена {min_price_val}")
-                continue
+            value = float(row.get(COL_MIN_PRICE))
         except (TypeError, ValueError):
-            skipped.append(f"артикул {art} - некорректная цена {min_price}")
             continue
-        
-        # Нормализуем артикул
-        offer_id = _normalize_offer_id(art)
-        
-        # Формируем запрос на обновление (только min_price)
-        updates.append({
-            "offer_id": offer_id,
-            "min_price": str(int(min_price_val))  # API ожидает строку
-        })
-    
-    if not updates:
-        print("⚠️ Нет товаров для обновления цен.")
-        if skipped:
-            print(f"   Пропущено: {len(skipped)} записей")
+        if art and value > 0 and not pd.isna(value):
+            wanted[_normalize_offer_id(art)] = int(round(value))
+    if not wanted:
+        print("⚠️ В costs.xlsx нет минимальных цен — сначала откройте «Цены и скидки» или нажмите «Рассчитать цены».")
         return
-    
-    print(f"✅ Найдено {len(updates)} товаров для обновления минимальной цены.")
-    if skipped:
-        print(f"⚠️ Пропущено {len(skipped)} записей (пустые артикулы или цены)")
-    
-    # Получаем текущие цены с Ozon для проверки
-    print("\n📡 Получение текущих цен продажи с Ozon для проверки...")
-    offer_ids_for_check = [item["offer_id"] for item in updates]
-    current_prices = get_current_prices_from_ozon(offer_ids_for_check)
-    
-    if current_prices:
-        print(f"✅ Получено цен для {len(current_prices)} товаров.")
-    else:
-        print("⚠️ Не удалось получить цены с Ozon (возможно, не настроены API ключи).")
-        print("   Продолжаем обновление без проверки...")
-    
-    # Проверяем, что минимальная цена не больше текущей цены продажи
-    validated_updates = []
-    price_warnings = []
-    
-    for update_item in updates:
-        offer_id = update_item["offer_id"]
-        min_price_val = float(update_item["min_price"])
-        
-        # Проверяем текущую цену
-        current_price = current_prices.get(offer_id) or current_prices.get(_normalize_offer_id(offer_id))
-        
-        if current_price is not None:
-            if min_price_val > current_price:
-                price_warnings.append({
-                    "offer_id": offer_id,
-                    "min_price": min_price_val,
-                    "current_price": current_price
-                })
-                # Пропускаем товары, где минимальная цена больше текущей
-                continue
-        
-        validated_updates.append(update_item)
-    
-    if price_warnings:
-        print(f"\n⚠️ Обнаружено {len(price_warnings)} товаров, где минимальная цена больше текущей цены продажи:")
-        print("   (эти товары будут пропущены)")
-        for warn in price_warnings[:10]:  # Показываем первые 10
-            print(f"   - Артикул {warn['offer_id']}: мин.цена {warn['min_price']:.0f} > текущая {warn['current_price']:.0f}")
-        if len(price_warnings) > 10:
-            print(f"   ... и ещё {len(price_warnings) - 10} товаров")
-        print("   💡 Решение: сначала обновите цену продажи, затем минимальную цену")
-    
-    if not validated_updates:
-        print("\n❌ Нет товаров для обновления после проверки цен.")
+
+    print("📡 Текущие цены и учёт минимальной цены в Ozon...")
+    rows = aa.build_rows(aa.load_prices(), {}, [])
+    by_offer = {row["offer_id"]: row for row in rows}
+    rows_by_pid = {row["product_id"]: row for row in rows}
+    entries, capped, missing = [], [], []
+    for offer_id, target in sorted(wanted.items(), key=lambda kv: (len(kv[0]), kv[0])):
+        row = by_offer.get(offer_id)
+        if not row:
+            missing.append(offer_id)
+            continue
+        price = row.get("price")
+        sent = target
+        if price and target > price:
+            sent = int(price)  # Ozon: «MinPrice must be less or equals than Price»
+            capped.append((offer_id, target, sent))
+        entries.append({"offer_id": offer_id, "product_id": row["product_id"], "min_price": str(sent),
+                        "min_price_for_auto_actions_enabled": True})
+    if missing:
+        print(f"⚠️ Нет в Ozon: {len(missing)} артикулов ({', '.join(missing[:8])}{'…' if len(missing) > 8 else ''}) — пропущены.")
+    if not entries:
+        print("❌ Нечего отправлять.")
         return
-    
-    print(f"\n✅ После проверки осталось {len(validated_updates)} товаров для обновления.")
-    updates = validated_updates
-    
-    # Разбиваем на батчи по 1000 товаров (лимит API)
-    batch_size = 1000
-    total_updated = 0
-    total_errors = 0
-    
-    for i in range(0, len(updates), batch_size):
-        batch = updates[i:i + batch_size]
-        batch_num = i // batch_size + 1
-        total_batches = (len(updates) + batch_size - 1) // batch_size
-        
-        print(f"\n📤 Отправка батча {batch_num}/{total_batches} ({len(batch)} товаров)...")
-        
-        try:
-            result = update_min_prices_on_ozon(batch)
-            
-            # API возвращает {"result": [список результатов по каждому товару]}
-            if isinstance(result, dict) and "result" in result:
-                results_list = result["result"]
-                
-                if isinstance(results_list, list):
-                    batch_updated = 0
-                    batch_errors = []
-                    
-                    for item_result in results_list:
-                        if isinstance(item_result, dict):
-                            offer_id = item_result.get("offer_id", "unknown")
-                            updated = item_result.get("updated", False)
-                            errors = item_result.get("errors", [])
-                            
-                            if updated:
-                                batch_updated += 1
-                            elif errors:
-                                # Собираем ошибки для вывода
-                                for err in errors:
-                                    if isinstance(err, dict):
-                                        err_msg = err.get("message", str(err))
-                                        err_code = err.get("code", "")
-                                        batch_errors.append(f"{offer_id}: {err_code} - {err_msg}")
-                                    else:
-                                        batch_errors.append(f"{offer_id}: {err}")
-                    
-                    total_updated += batch_updated
-                    total_errors += len(results_list) - batch_updated
-                    
-                    if batch_updated > 0:
-                        print(f"   ✅ Успешно обновлено: {batch_updated} товаров")
-                    
-                    if batch_errors:
-                        print(f"   ⚠️ Ошибки при обновлении: {len(batch_errors)} товаров")
-                        # Группируем ошибки по типу
-                        error_counts = {}
-                        for err in batch_errors:
-                            if "MinPrice must be less or equals than Price" in err:
-                                error_counts["min_price_too_high"] = error_counts.get("min_price_too_high", 0) + 1
-                            elif "NOT_FOUND" in err:
-                                error_counts["not_found"] = error_counts.get("not_found", 0) + 1
-                            else:
-                                error_counts["other"] = error_counts.get("other", 0) + 1
-                        
-                        if "min_price_too_high" in error_counts:
-                            print(f"      - Минимальная цена больше текущей цены продажи: {error_counts['min_price_too_high']} товаров")
-                            print(f"        (нужно сначала обновить цену продажи, затем минимальную)")
-                        if "not_found" in error_counts:
-                            print(f"      - Товар не найден на Ozon: {error_counts['not_found']} товаров")
-                        if "other" in error_counts:
-                            print(f"      - Другие ошибки: {error_counts['other']} товаров")
-                        
-                        # Показываем примеры ошибок
-                        unique_errors = list(set(batch_errors))[:3]
-                        for err in unique_errors:
-                            print(f"        Пример: {err}")
-                else:
-                    print(f"   ⚠️ Неожиданный формат result: {type(results_list)}")
-                    total_errors += len(batch)
-            else:
-                print(f"   ⚠️ Неожиданный формат ответа: {result}")
-                total_errors += len(batch)
-            
-        except Exception as e:
-            print(f"   ❌ Ошибка при обновлении батча: {e}")
-            import traceback
-            print(f"   Детали: {traceback.format_exc()}")
-            total_errors += len(batch)
-    
-    print(f"\n✅ Обновление завершено.")
-    print(f"   Обновлено товаров: {total_updated}")
-    if total_errors > 0:
-        print(f"   Ошибок: {total_errors}")
-        raise RuntimeError(f"Обновление цен завершено с ошибками: {total_errors}; успешно: {total_updated}.")
+
+    print(f"📤 Отправляю минимальные цены {len(entries)} товаров и включаю их учёт при автодобавлении в акции...")
+    errors = _send_min_prices(entries, rows_by_pid)
+    ok_ids = [e["product_id"] for e in entries if e["product_id"] not in errors]
+    if ok_ids:
+        print("⏱ Продлеваю учёт минимальной цены на 30 дней...")
+        for start in range(0, len(ok_ids), 100):
+            aa._post("/v1/product/action/timer/update", {"product_ids": [str(pid) for pid in ok_ids[start:start + 100]]})
+
+    time.sleep(2)  # Ozon применяет изменения не мгновенно
+    print("🔎 Проверяю по данным Ozon...")
+    after = {row["product_id"]: row for row in aa.build_rows(aa.load_prices(), aa.load_timers(ok_ids), [])} if ok_ids else {}
+    confirmed, not_applied = 0, []
+    for entry in entries:
+        pid = entry["product_id"]
+        if pid in errors:
+            continue
+        row = after.get(pid) or {}
+        if row.get("min_price") is not None and int(round(row["min_price"])) == int(entry["min_price"]) and row.get("min_price_on"):
+            confirmed += 1
+        else:
+            not_applied.append(f"{entry['offer_id']}: в Ozon мин. цена {row.get('min_price')}, учёт {'включён' if row.get('min_price_on') else 'выключен'}")
+
+    print(f"\n✅ Минимальная цена и её учёт в акциях действуют у {confirmed} из {len(entries)} товаров (проверено по данным Ozon).")
+    expires = sorted(r["expires_at"] for pid, r in after.items() if r.get("expires_at") and pid in ok_ids)
+    if expires:
+        print(f"   Учёт действует до {expires[0][:10]} — продлите до этой даты (кнопка ещё раз или «Акции» → «Автодобавление»).")
+    if capped:
+        print(f"\n⚠️ У {len(capped)} товаров цена на Ozon ниже вашей минимальной — Ozon не принимает минимальную цену выше цены,")
+        print("   поэтому в Ozon записана текущая цена: дешевле неё в акции не добавят. Чтобы защитить свою минимальную, поднимите цену:")
+        for offer_id, target, sent in capped[:12]:
+            print(f"   - {offer_id}: ваша минимальная {target} ₽, цена на Ozon {sent} ₽")
+        if len(capped) > 12:
+            print(f"   … и ещё {len(capped) - 12}")
+    failed = [f"{rows_by_pid.get(pid, {}).get('offer_id', pid)}: {msg}" for pid, msg in errors.items()] + not_applied
+    if failed:
+        print(f"\n❌ Не применилось у {len(failed)} товаров:")
+        for line in failed[:10]:
+            print(f"   - {line}")
+        raise RuntimeError(f"Минимальные цены: не применилось у {len(failed)} из {len(entries)} товаров.")
 
 
 def main():

@@ -44,6 +44,18 @@ class CommissionTests(unittest.TestCase):
         self.assertEqual(rates, {"1202": 0.52, "1102": 0.235})
         self.assertEqual(request.call_count, 1)
 
+    def test_rates_request_uses_ozon_article_format(self):
+        import recommended_prices as rp
+        from unittest.mock import Mock
+        import requests
+        page = {"items": [{"offer_id": "1101", "commissions": {"sales_percent_fbo": 52}}], "cursor": ""}
+        response = Mock(status_code=200, json=Mock(return_value=page), raise_for_status=Mock())
+        with patch.object(requests.Session, "request", return_value=response) as request:
+            rates = rp.get_sales_commission_rates(["1101.0", "1101", "  "])  # артикулы из costs.xlsx бывают числами
+        sent = request.call_args.kwargs["json"]["filter"]["offer_id"]
+        self.assertEqual(sent, ["1101"])
+        self.assertEqual(rates, {"1101": 0.52})
+
     def test_economics_use_article_rate_and_fall_back_to_report_average(self):
         import pandas as pd
         import recommended_prices as rp

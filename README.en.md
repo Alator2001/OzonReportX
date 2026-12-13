@@ -173,7 +173,8 @@ report to `reports/Ozon/<Year>/<Month> <Year>.xlsx`.
   minimum and target prices and pulls current prices from Ozon (at most every 5 minutes).
 - Commission is Ozon's current rate for each product (including the boost surcharge if the product is in a boost
   promotion); logistics comes from last month's report.
-- «⋯» → «Обновить минимальные цены в Ozon» sends minimum prices to Ozon so auto-promotions can't go below them.
+- **«Мин. цены в Ozon»** sends minimum prices to Ozon and turns on their use in promotions for 30 days, so Ozon
+  won't add a product to a promotion below it. Press it again after 30 days — Ozon switches this off on its own.
 - **Discount requests** load when you open the section. The app suggests approving a request if the price is not below
   your minimum. «Обработать автоматически» (Process automatically) approves recommended requests and **declines** the rest.
 

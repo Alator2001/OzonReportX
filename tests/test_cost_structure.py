@@ -72,6 +72,38 @@ class StructureTests(unittest.TestCase):
         self.assertEqual(structure.logistics_source("7001")[1], "магазин")
         self.assertIn("12xx — 203 ₽", structure.summary())
 
+    def write_rows(self, rows):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = rp.ORDER_SHEET
+        ws.append([*HEADER, "Сумма начисления"])
+        for status, article, logistics, amount in rows:
+            ws.append([status, "1", "Товар", article, 1, 1000, "-" if status == "cancelled" else -500, logistics, amount])
+        ws["Q15"] = 50.0
+        wb.save(self.path)
+
+    def test_cancellations_are_shared_by_the_series(self):
+        # Серия 11xx: 1102 и 1103 — по две продажи, отменили 1104 (без продаж) за 200 ₽ и 1102 за 100 ₽.
+        # 300 ₽ отмен на 4 проданные штуки серии = 75 ₽ к логистике каждого артикула серии, а не 50 ₽ к одному 1102.
+        self.write_rows([("delivered", "1102", -150, 350), ("delivered", "1102", -150, 350),
+                         ("delivered", "1103", -170, 330), ("delivered", "1103", -170, 330),
+                         ("cancelled", "1104", "-", -200), ("cancelled", "1102", "-", -100),
+                         ("delivered", "7001", -100, 400)])
+        structure = rp.load_cost_structure(self.path)
+        self.assertAlmostEqual(structure.logistics_for("1102"), 150 + 75)
+        self.assertAlmostEqual(structure.logistics_for("1103"), 170 + 75)
+        self.assertAlmostEqual(structure.logistics_for("1104"), 160 + 75)   # своих продаж нет — доставка серии + отмены серии
+        self.assertAlmostEqual(structure.cancel_avg, 300 / 5)
+        self.assertAlmostEqual(structure.logistics_for("7001"), (300 + 340 + 100) / 5 + 60)  # мало данных — по магазину
+
+    def test_series_without_cancellations_adds_nothing(self):
+        self.write_rows([("delivered", "1102", -150, 350), ("delivered", "1102", -150, 350), ("delivered", "1103", -150, 350),
+                         ("delivered", "7001", -100, 400), ("delivered", "7002", -100, 400), ("delivered", "7003", -100, 400),
+                         ("cancelled", "7001", "-", -90)])
+        structure = rp.load_cost_structure(self.path)
+        self.assertAlmostEqual(structure.logistics_for("1102"), 150)       # в 11xx отмен не было
+        self.assertAlmostEqual(structure.logistics_for("7002"), 100 + 30)  # 90 ₽ отмен на 3 штуки серии 70xx
+
     def test_report_without_logistics_is_an_error(self):
         make_report(self.path, [("1101", 1, "-")])
         with self.assertRaises(ValueError):
