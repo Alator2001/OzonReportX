@@ -31,7 +31,7 @@ HELP = {
     "WB Выручка": "Сколько заплатили покупатели за проданные товары (уже со скидкой WB) по финансовым отчётам WB за месяц.",
     "WB Чистая прибыль": "«К выплате» от WB минус себестоимость из wb_costs.xlsx. Комиссия, логистика, хранение и прочие "
                          "удержания WB уже вычтены из выплаты. Налоги и внешние расходы не входят.",
-    "WB Маржа": "Чистая прибыль / выручка.",
+    "WB Рентабельность": "Рентабельность по чистой прибыли: чистая прибыль / выручка.",
     "WB Средний чек": "Выручка / число заказов с продажей.",
     "WB Скидка": "Средняя скидка WB покупателю (СПП). Её оплачивает WB из своей комиссии — на вашу выплату не влияет.",
     "WB Комиссия": "Сколько WB удержал из ваших цен со скидкой продавца по ставке комиссии (у магазина 38–41,5% "
@@ -402,8 +402,8 @@ class WbDashboard:
                 self._tip(ui.dash_stat("Чистая прибыль", money(profit) if profit is not None else "—",
                                        "после всех расходов" if profit is not None else "не посчитана — см. ниже",
                                        None if profit is None else pal["good"] if profit >= 0 else pal["bad"]), "WB Чистая прибыль"),
-                self._tip(ui.dash_stat("Маржа", percent(margin) if margin is not None else "—", "чистая прибыль / выручка",
-                                       margin_color), "WB Маржа"),
+                self._tip(ui.dash_stat("Рентабельность", percent(margin) if margin is not None else "—", "чистая прибыль / выручка",
+                                       margin_color), "WB Рентабельность"),
                 self._tip(ui.dash_stat("Средний чек", money(_rub(summary["average"])), "выручка / заказы"), "WB Средний чек"),
             ]),
             ft.ResponsiveRow([ui.dash_list(title, group_rows, rows_total) for title, group_rows in groups],

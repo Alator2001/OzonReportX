@@ -351,18 +351,27 @@ def get_transactions_by_posting(date_from, date_to, session: Optional[requests.S
                         continue  # Account-wide charges have no posting to attach to.
                     if not isinstance(number, str):
                         raise ValueError("Некорректный номер отправления в начислении.")
-                    sale = Decimal(0)
+                    sale = Decimal(0)          # цена продавца (база тарифа)
+                    settled = Decimal(0)       # sale_amount: от неё Ozon считает выплату
+                    buyer_paid = Decimal(0)    # сколько заплатил покупатель
                     commission = Decimal(0)
                     has_commission_data = False
                     for product in (accrual.get("posting") or {}).get("products", []) or []:
                         details = product.get("commission")
                         if details:
                             has_commission_data = True
-                            # Выручка — sale_amount: от неё Ozon считает итог (sale_amount − комиссия −
-                            # доставка = total_amount). seller_price бывает выше (заказ 0144979703-0621-1:
-                            # 1809 против 1202,66), и разница попадала бы в «Логистику». Старый формат
-                            # без sale_amount — по seller_price.
-                            sale += _accrual_money(details.get("sale_amount") or details["seller_price"])
+                            # С 01.12.2026 у начисления три цены (заказ 0215144842-0030-1): seller_price 1224 —
+                            # цена продавца, база тарифа; sale_price 690,48 — оплатил покупатель;
+                            # sale_amount 697,38 = sale_price + coinvestment (софинансирование Ozon), от неё
+                            # итог: sale_amount − комиссия − доставка = total_amount. Выручка и проценты — от
+                            # seller_price (сравнимо с месяцами до декабря), разница sale_amount − seller_price —
+                            # отдельной колонкой «Скидка покупателю», чтобы не попасть в логистику.
+                            # Старый формат: только seller_price — все три цены равны ей.
+                            seller_price = _accrual_money(details["seller_price"])
+                            sale += seller_price
+                            settled += _accrual_money(details["sale_amount"]) if details.get("sale_amount") else seller_price
+                            buyer_paid += _accrual_money(details["sale_price"]) if details.get("sale_price") else (
+                                _accrual_money(details["sale_amount"]) if details.get("sale_amount") else seller_price)
                             # С 01.12.2026 Ozon отдаёт sale_commission = null, а комиссию — в поле
                             # commission (до этого оба поля приходили с одинаковой суммой).
                             commission += _accrual_money(details.get("sale_commission") or details.get("commission"))
@@ -370,6 +379,8 @@ def get_transactions_by_posting(date_from, date_to, session: Optional[requests.S
                         "amount": _accrual_money(accrual["total_amount"]),
                         "sale_commission": commission,
                         "accruals_for_sale": sale,
+                        "sale_amount": settled,
+                        "buyer_paid": buyer_paid,
                         # A return/reversal accrual carries a negative seller_price (Ozon books it
                         # as its own "Возврат" entry). The posting's own status stays "delivered"
                         # forever in this case — Ozon does not reflect post-delivery returns there —
@@ -440,6 +451,23 @@ def _safe_save_excel(df: pd.DataFrame, output_file: str, sheet_name: str = "Shee
     return output_file
 
 # 📊 Преобразуем данные в Excel
+def _customer_paid(post: Dict[str, Any]) -> Optional[float]:
+    """Сколько заплатил покупатель по данным заказа: customer_price × количество. None — Ozon не отдал (FBO)."""
+    total, found = 0.0, False
+    for product in (post.get("financial_data") or {}).get("products", []) or []:
+        value = product.get("customer_price")
+        if isinstance(value, dict):
+            value = value.get("amount")
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if value:
+            total += value * int(product.get("quantity") or 1)
+            found = True
+    return total if found else None
+
+
 def to_excel(postings, date_from, date_to, month, year, output_file=None, session: Optional[requests.Session] = None,
              cost_overrides: Optional[Dict[str, float]] = None):
     from datetime import datetime
@@ -534,13 +562,18 @@ def to_excel(postings, date_from, date_to, month, year, output_file=None, sessio
         # Суммируем итог каждого начисления один раз; детали не прибавляем повторно.
         amount = 0.0
         sale_commission = 0.0
-        price = 0.0
+        pending_discount = False  # скидка неизвестна, пока нет начисления
+        price = 0.0        # цена продавца (база тарифа) — выручка отчёта
+        settled = 0.0      # sale_amount — база выплаты Ozon
+        buyer_paid = 0.0   # оплачено покупателем — для сравнения с WB
 
         transactions = transactions_by_posting.get(posting_number, [])
         for trans in transactions or []:
             amount += float(trans.get("amount") or 0)
             sale_commission += float(trans.get("sale_commission") or 0)
             price += float(trans.get("accruals_for_sale") or 0)
+            settled += float(trans.get("sale_amount", trans.get("accruals_for_sale")) or 0)
+            buyer_paid += float(trans.get("buyer_paid", trans.get("accruals_for_sale")) or 0)
         has_commission_data = any(trans.get("has_commission_data") for trans in transactions or [])
         was_returned = any(trans.get("is_return") for trans in transactions or [])
         # Cross-border postings (Ozon settles with the seller on customs/currency-conversion timing,
@@ -558,6 +591,12 @@ def to_excel(postings, date_from, date_to, month, year, output_file=None, sessio
             # Skipped when has_commission_data is True: there price==0 means a sale was fully offset
             # by its own return within the period (see was_returned below) — a genuine zero, not a gap.
             price = sum(float(it.get("price") or 0) * int(it.get("quantity", 0) or 0) for it in items)
+            settled = price
+            # Начисления ещё нет: оплату покупателя берём из заказа (financial_data.customer_price за штуку —
+            # то же, что «Оплачено покупателем» в кабинете; 0182467322-0192-2: цена 2088, покупатель 1365,85).
+            # FBO-заказы это поле не отдают — тогда пусто, а не цена продавца.
+            buyer_paid = _customer_paid(post)
+            pending_discount = True
 
         # Формируем значения в зависимости от статуса
         if status == "delivering":
@@ -586,7 +625,7 @@ def to_excel(postings, date_from, date_to, month, year, output_file=None, sessio
             status = "returned"
             amount_cell = amount
             sale_commission_cell = sale_commission
-            delivery_cost_cell = amount - price - sale_commission
+            delivery_cost_cell = amount - settled - sale_commission
             cost_price = 0.0
             profit_cell = amount
         elif status == "delivered" and not has_commission_data:
@@ -610,12 +649,12 @@ def to_excel(postings, date_from, date_to, month, year, output_file=None, sessio
         elif status == "delivered":
             amount_cell = amount
             sale_commission_cell = sale_commission
-            delivery_cost_cell = amount - price - sale_commission
+            delivery_cost_cell = amount - settled - sale_commission
             profit_cell = amount + cost_price
         elif status == "returned":
             amount_cell = amount
             sale_commission_cell = sale_commission
-            delivery_cost_cell = amount - price - sale_commission
+            delivery_cost_cell = amount - settled - sale_commission
             cost_price = 0.0
             profit_cell = amount
         else:
@@ -639,7 +678,11 @@ def to_excel(postings, date_from, date_to, month, year, output_file=None, sessio
             "Себестоимость": cost_price,
             "Прибыль": profit_cell,
             "Дата отгрузки": date,
-            "Схема": post.get("__schema", "")
+            "Схема": post.get("__schema", ""),
+            # N, O — после прежних колонок: позиции A–M читают программа, расчёт цен и сверка.
+            # Цена продажи (F, цена продавца) + скидки + комиссия + логистика = сумма начисления.
+            "Оплачено покупателем": round(buyer_paid, 2) if buyer_paid is not None else None,
+            "Скидка покупателю": None if pending_discount else round(settled - price, 2),
         })
 
         # выводим прогресс каждые 5 записей и на финише
@@ -880,11 +923,13 @@ def calc_business_indicators(
 
         # Общая выручка — только проданное: доставленные заказы и возвраты (у возврата сумма продажи
         # обнуляется или уходит в минус). Отмены, заказы в пути и ожидающие расчёта Ozon — не выручка.
+        # Выручка — по цене продавца (F). Скидка покупателю (O, с 12.2026) — отдельно: раньше Ozon включал её
+        # в комиссию, поэтому для сравнения с прошлыми месяцами «Комиссии Ozon» = комиссия + скидка.
         sales_revenue = 0
-        for status_cell, price_cell in zip(ws["A"][1:], ws["F"][1:]):
-            status_text = str(status_cell.value or "").strip().lower()
-            if status_text in ("delivered", "returned") and isinstance(price_cell.value, (int, float)):
-                sales_revenue += price_cell.value
+        for row_cells in ws.iter_rows(min_row=2, max_col=6):
+            status_text = str(row_cells[0].value or "").strip().lower()
+            if status_text in ("delivered", "returned") and isinstance(row_cells[5].value, (int, float)):
+                sales_revenue += row_cells[5].value
 
         net_profit = 0
         for cell in ws["K"][1:]:
@@ -929,6 +974,8 @@ def calc_business_indicators(
             comm_val = ws.cell(row=row, column=7).value
             log_val = ws.cell(row=row, column=8).value
             amount_val = ws.cell(row=row, column=9).value
+            discount_val = ws.cell(row=row, column=15).value
+            discount = abs(discount_val) if isinstance(discount_val, (int, float)) else 0.0
             if isinstance(amount_val, (int, float)):
                 our_amount_total += amount_val
 
@@ -950,8 +997,8 @@ def calc_business_indicators(
                     revenue_for_avg_check += price
                     orders_nonzero_price += 1
                 if comm is not None:
-                    commission_total += abs(comm)
-                    ratios_commission_pct.append(abs((comm / price) * 100))
+                    commission_total += abs(comm) + discount
+                    ratios_commission_pct.append((abs(comm) + discount) / abs(price) * 100)
                 if log is not None:
                     logistics_total += abs(log)
                     ratios_logistics_pct.append(abs((log / price) * 100))
@@ -967,6 +1014,8 @@ def calc_business_indicators(
         account_charges_total = sum(account_charges.values())
         net_profit = net_profit - total_marketing_cost - fbo_storage_cost + account_charges_total
         net_profit_margin = (net_profit / sales_revenue) * 100 if sales_revenue > 0 else 0
+        # Валовая прибыль = выручка по цене продавца − себестоимость. Скидку покупателю не вычитаем: до 12.2026 она
+        # была внутри комиссии и валовую прибыль не уменьшала — иначе месяцы до и после декабря несравнимы.
         gross_profit = sales_revenue + cost_price
         gross_profit_margin = (gross_profit / sales_revenue) * 100 if sales_revenue > 0 else 0
         operating_expenses = gross_profit - net_profit

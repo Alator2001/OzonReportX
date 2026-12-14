@@ -78,7 +78,7 @@ def to_date(value):
 def read_source(wb):
     ws = data_sheet(wb, ORDERS)
     orders = []
-    for r in ws.iter_rows(min_row=2, max_col=13, values_only=True):
+    for r in ws.iter_rows(min_row=2, max_col=15, values_only=True):
         if not r[1]:
             continue
         status = str(r[0] or "").strip()
@@ -87,6 +87,8 @@ def read_source(wb):
             "status": STATUS.get(status, status), "raw_status": status, "number": r[1], "name": r[2],
             "article": r[3], "qty": num(r[4]), "price": num(r[5]), "commission": num(r[6]), "logistics": num(r[7]),
             "accrued": num(r[8]), "cost": num(r[9]), "profit": num(r[10]), "date": to_date(r[11]), "scheme": r[12],
+            # N, O — с декабря 2026; в отчётах раньше их нет (пусто).
+            "buyer_paid": num(r[13]) if len(r) > 13 else None, "discount": num(r[14]) if len(r) > 14 else None,
             "note": note,
         })
     summary = {}
@@ -158,7 +160,7 @@ def build_summary(ws, title_month, created, orders, summary, payouts, settle, ch
     cards = [
         ("Выручка", revenue, RUB, f"{len(delivered)} доставленных заказов", PRIMARY_SOFT, TEXT),
         ("Чистая прибыль", profit, RUB_SIGNED, "после всех расходов и себестоимости", PRIMARY_SOFT, PRIMARY if profit >= 0 else DANGER),
-        ("Маржа", profit / revenue if revenue else 0, PCT, "чистая прибыль / выручка", PRIMARY_SOFT, TEXT),
+        ("Рентабельность", profit / revenue if revenue else 0, PCT, "чистая прибыль / выручка", PRIMARY_SOFT, TEXT),
         ("Ozon ещё должен", owed if settled else "—", RUB,
          "сверка выплат ещё не проводилась" if not settled else
          "месяц закрыт выплатами" if settle["closed"] == "Да" else "по сверке выплат ниже",
@@ -181,17 +183,20 @@ def build_summary(ws, title_month, created, orders, summary, payouts, settle, ch
     # Из чего сложилась прибыль
     section(ws, 9, "Из чего сложилась прибыль", span=3)
     commission = sum(o["commission"] or 0 for o in orders)
+    discount = sum(o.get("discount") or 0 for o in orders)
     logistics = sum(o["logistics"] or 0 for o in orders)
     cost = sum(o["cost"] or 0 for o in orders)
     # Как в отчёте: заказы, ожидающие расчёта Ozon (прибыль не число), в прибыль не входят.
     accrued = sum(o["accrued"] or 0 for o in orders if o["profit"] is not None)
-    other_orders = accrued - revenue - commission - logistics
+    other_orders = accrued - revenue - discount - commission - logistics
     promo = -(num(summary.get("Продвижение Ozon")) or 0)
     external = -(num(summary.get("Внешний маркетинг")) or 0)
     storage = -(num(summary.get("Расход хранения FBO")) or 0)
     outside = -(num(summary.get("Расходы Ozon вне заказов")) or 0)
     lines = [
         ("Выручка (доставленные заказы)", revenue),
+        # С 12.2026 Ozon показывает скидку покупателю отдельно; раньше она была внутри комиссии.
+        *([("Скидка покупателю", discount)] if discount else []),
         ("Комиссия Ozon", commission),
         ("Логистика", logistics),
         ("Отмены, возвраты и прочее по заказам", other_orders),
@@ -310,7 +315,7 @@ def build_summary(ws, title_month, created, orders, summary, payouts, settle, ch
         a["revenue"] += o["price"] or 0
         a["profit"] += o["profit"] or 0
     top = sorted(by_article.items(), key=lambda kv: kv[1]["profit"], reverse=True)
-    heads = ["Товар", "Артикул", "Продано, шт", "", "Выручка", "Прибыль", "Маржа"]
+    heads = ["Товар", "Артикул", "Продано, шт", "", "Выручка", "Прибыль", "Рентабельность"]
     for c, text in zip("BCDEFGH", heads):
         ws[f"{c}{row + 1}"] = text
         ws[f"{c}{row + 1}"].font = Font(size=9, bold=True, color=MUTED)
@@ -341,38 +346,45 @@ def build_summary(ws, title_month, created, orders, summary, payouts, settle, ch
 # ── Лист «Заказы» ──────────────────────────────────────────────────────────
 
 def build_orders(ws, orders):
-    heads = ["Дата отгрузки", "Номер заказа", "Товар", "Артикул", "Схема", "Статус", "Кол-во", "Цена продажи",
-             "Комиссия Ozon", "Логистика", "Начислено Ozon", "Себестоимость", "Прибыль", "Комментарий"]
+    # Цена продавца + скидки + комиссия + логистика = начислено Ozon. «Оплачено покупателем» — справочно,
+    # для сравнения с WB; выручка и проценты — от цены продавца (сравнимо с месяцами до декабря 2026).
+    heads = ["Дата отгрузки", "Номер заказа", "Товар", "Артикул", "Схема", "Статус", "Кол-во",
+             "Цена продавца (база тарифа)", "Оплачено покупателем", "Скидка покупателю (до 12.2026 — в комиссии)", "Комиссия Ozon",
+             "Логистика", "Начислено Ozon", "Себестоимость", "Прибыль", "Комментарий"]
+    money_cols = range(8, 16)          # H … O
+    profit_col, last_col = 15, 16      # O «Прибыль», P «Комментарий»
     header_row(ws, 1, heads)
     for i, o in enumerate(sorted(orders, key=lambda o: (o["date"] or date.min, o["number"])), start=2):
         values = [o["date"], o["number"], o["name"], o["article"], o["scheme"], o["status"], o["qty"], o["price"],
-                  o["commission"], o["logistics"], o["accrued"], o["cost"], o["profit"], o["note"]]
+                  o.get("buyer_paid"), o.get("discount"), o["commission"], o["logistics"], o["accrued"], o["cost"],
+                  o["profit"], o["note"]]
         for col, v in enumerate(values, start=1):
             ws.cell(row=i, column=col, value=v)
         ws.cell(row=i, column=1).number_format = DATE
         ws.cell(row=i, column=4).number_format = "0"
         ws.cell(row=i, column=7).number_format = INT
-        for col in range(8, 14):
-            ws.cell(row=i, column=col).number_format = RUB_KOP if col == 13 else MONEY
+        for col in money_cols:
+            ws.cell(row=i, column=col).number_format = RUB_KOP if col == profit_col else MONEY
     last = len(orders) + 1
     if not orders:
         # Таблица Excel без строк данных — повреждённый файл; пустой месяц — только шапка и пояснение.
         ws.cell(row=2, column=1, value="Заказов в этом месяце нет").font = Font(italic=True, color=MUTED)
         widths(ws, {"A": 14, "B": 20, "C": 46})
         return
-    table(ws, f"A1:N{last}", "Заказы", "TableStyleLight8")
+    end = get_column_letter(last_col)
+    table(ws, f"A1:{end}{last}", "Заказы", "TableStyleLight8")
     total = last + 1
     ws.cell(row=total, column=1, value="Итого (по видимым строкам)").font = Font(bold=True)
-    for col in range(7, 14):
+    for col in range(7, profit_col + 1):
         letter = get_column_letter(col)
         c = ws.cell(row=total, column=col, value=f"=SUBTOTAL(109,{letter}2:{letter}{last})")
-        c.number_format = INT if col == 7 else (RUB_KOP if col == 13 else MONEY)
+        c.number_format = INT if col == 7 else (RUB_KOP if col == profit_col else MONEY)
         c.font = Font(bold=True)
-    for col in range(1, 15):
+    for col in range(1, last_col + 1):
         ws.cell(row=total, column=col).fill = fill(PRIMARY_SOFT)
         ws.cell(row=total, column=col).border = Border(top=Side(style="medium", color=PRIMARY))
-    widths(ws, {"A": 14, "B": 20, "C": 46, "D": 11, "E": 9, "F": 21, "G": 10, "H": 15, "I": 16, "J": 14, "K": 16,
-                "L": 16, "M": 14, "N": 42})
+    widths(ws, {"A": 14, "B": 20, "C": 46, "D": 11, "E": 9, "F": 21, "G": 10, "H": 16, "I": 16, "J": 16, "K": 15,
+                "L": 14, "M": 16, "N": 16, "O": 14, "P": 42})
     ws.row_dimensions[1].height = 36
     ws.freeze_panes = "D2"
     rng = f"F2:F{last}"
@@ -380,9 +392,10 @@ def build_orders(ws, orders):
                             ("Ожидает расчёта Ozon", ACCENT, ACCENT_SOFT), ("В пути", ACCENT, ACCENT_SOFT)]:
         ws.conditional_formatting.add(rng, CellIsRule(operator="equal", formula=[f'"{text}"'],
                                                       font=Font(color=color), fill=fill(bg)))
-    ws.conditional_formatting.add(f"A2:N{last}", FormulaRule(formula=['$F2="Отменён"'], font=Font(color="9A9AA0")))
-    ws.conditional_formatting.add(f"M2:M{last}", CellIsRule(operator="lessThan", formula=["0"],
-                                                            font=Font(color=DANGER, bold=True), fill=fill(DANGER_SOFT)))
+    ws.conditional_formatting.add(f"A2:{end}{last}", FormulaRule(formula=['$F2="Отменён"'], font=Font(color="9A9AA0")))
+    profit = get_column_letter(profit_col)
+    ws.conditional_formatting.add(f"{profit}2:{profit}{last}", CellIsRule(operator="lessThan", formula=["0"],
+                                                                          font=Font(color=DANGER, bold=True), fill=fill(DANGER_SOFT)))
 
 
 # ── Лист «Расходы вне заказов» ─────────────────────────────────────────────

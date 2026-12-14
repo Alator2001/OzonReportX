@@ -317,6 +317,8 @@ class AnalyticsTools:
             "profit": "SUM(profit)",
             "cost": "SUM(cost)",
             "avg_price": f"AVG(CASE WHEN status = '{delivered}' AND sale_price <> 0 THEN sale_price END)",
+            # Цена на витрине — сколько заплатил покупатель: этим сравнивают Ozon и WB (у Ozon — с 12.2026).
+            "avg_buyer_paid": f"AVG(CASE WHEN status = '{delivered}' AND buyer_paid <> 0 THEN buyer_paid END)",
         }
         if marketplace == "ozon":
             expressions["commission"] = "SUM(ABS(commission))"
@@ -545,6 +547,7 @@ class AnalyticsTools:
                    SUM(CASE WHEN status IN ('delivered','returned') THEN sale_price ELSE 0 END) AS revenue,
                    SUM(profit) AS profit,
                    AVG(CASE WHEN status = 'delivered' AND sale_price <> 0 THEN sale_price END) AS avg_price,
+                   AVG(CASE WHEN status = 'delivered' AND buyer_paid <> 0 THEN buyer_paid END) AS avg_buyer_paid,
                    SUM(scheme = 'FBO') AS fbo_orders
             FROM ozon_orders WHERE artikul = ? AND period > ? GROUP BY period ORDER BY period
         """, (artikul, shift_period(last, -12)))
@@ -596,6 +599,7 @@ class AnalyticsTools:
                 """, (sku, last_day))
         wb = query_table(conn, """
             SELECT period, COUNT(*) AS orders, SUM(CASE WHEN status IN ('продажа','возврат') THEN sale_price ELSE 0 END) AS revenue,
+                   AVG(CASE WHEN status = 'продажа' AND buyer_paid <> 0 THEN buyer_paid END) AS avg_buyer_paid,
                    SUM(profit) AS profit FROM wb_orders WHERE artikul = ? GROUP BY period ORDER BY period
         """, (artikul,))
         if wb["rows"]:
@@ -969,8 +973,9 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                  "marketplace": _MARKETPLACE}),
     tool_schema("sales_metrics",
                 "Показатели продаж, посчитанные по заказам, с разбивкой: orders, delivered, cancelled, returned, units, revenue, profit, "
-                "cost, avg_price, commission, logistics, margin_pct, cancel_rate_pct. Для рейтингов товаров, сравнения месяцев, "
-                "схем FBO/FBS, отмен. Можно за любой диапазон месяцев.",
+                "cost, avg_price, avg_buyer_paid, commission, logistics, margin_pct, cancel_rate_pct. Для рейтингов товаров, "
+                "сравнения месяцев, схем FBO/FBS, отмен. Можно за любой диапазон месяцев. revenue, avg_price и margin_pct у Ozon — "
+                "от цены продавца; цены Ozon и WB на витрине сравнивай по avg_buyer_paid (сколько заплатил покупатель).",
                 {"period_from": _PERIOD, "period_to": _PERIOD,
                  "group_by": {"type": "array", "items": {"type": "string", "enum": ["period", "artikul", "scheme", "status"]},
                               "description": "Разбивка; пусто — один итог"},

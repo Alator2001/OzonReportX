@@ -44,7 +44,7 @@ except ModuleNotFoundError:
 ROOT = DATA_ROOT
 WAREHOUSE_PATH = Path(".cache") / "ai" / "warehouse.db"
 # Меняйте при изменении CATALOG: старая база удаляется и собирается заново.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MONTHS_RU = [
     "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
@@ -70,7 +70,12 @@ CATALOG: Dict[str, Dict[str, Any]] = {
             "artikul": ("TEXT", ARTIKUL + "; в отправлении из нескольких товаров — артикулы через запятую "
                                 "(«1101, 1105»), суммы строки — по всему отправлению"),
             "quantity": ("REAL", "Количество, шт."),
-            "sale_price": ("REAL", "Цена продажи, ₽"),
+            "sale_price": ("REAL", "Цена продавца (база тарифа), ₽ — выручка; от неё доли комиссии, логистики и "
+                                   "рентабельность, сравнимо между месяцами"),
+            "buyer_paid": ("REAL", "Оплачено покупателем, ₽ — для сравнения витрин Ozon и WB (у WB это sale_price). "
+                                   "С декабря 2026; в отчётах раньше пусто"),
+            "price_discount": ("REAL", "Скидка покупателю, ₽ (минус): sale_amount Ozon − цена продавца. "
+                                       "sale_price + price_discount + commission + logistics = accrual"),
             "commission": ("REAL", "Комиссия Ozon за продажу, ₽ (минус)"),
             "logistics": ("REAL", "Логистика, включая операционные ошибки продавца, ₽ (минус)"),
             "accrual": ("REAL", "Сумма начисления Ozon по заказу, ₽"),
@@ -296,7 +301,8 @@ CATALOG: Dict[str, Dict[str, Any]] = {
             "product_name": ("TEXT", "Название товара"),
             "artikul": ("TEXT", "Артикул продавца WB"),
             "quantity": ("REAL", "Количество, шт."),
-            "sale_price": ("REAL", "Цена продажи, ₽"),
+            "sale_price": ("REAL", "Цена продажи, ₽ — сколько заплатил покупатель (со скидкой WB)"),
+            "buyer_paid": ("REAL", "Оплачено покупателем, ₽ (= sale_price) — сравнивать с ozon_orders.buyer_paid"),
             "accrual": ("REAL", "Сумма начисления WB, ₽"),
             "cost": ("REAL", "Себестоимость, ₽ (минус)"),
             "profit": ("REAL", "Прибыль, ₽"),
@@ -587,6 +593,8 @@ ORDER_COLUMNS = {
     "artikul": ["Артикул"],
     "quantity": ["Количество шт."],
     "sale_price": ["Цена продажи"],
+    "buyer_paid": ["Оплачено покупателем"],
+    "price_discount": ["Скидка покупателю"],
     "commission": ["Комиссия за продажу Ozon"],
     "logistics": ["Логистика (Включает операционные ошибки продавца)", "Логистика"],
     "accrual": ["Сумма начисления"],
@@ -686,6 +694,7 @@ WB_ORDER_COLUMNS = {
     "artikul": ["Артикул"],
     "quantity": ["Количество шт."],
     "sale_price": ["Цена продажи"],
+    "buyer_paid": ["Цена продажи"],
     "accrual": ["Сумма начисления"],
     "cost": ["Себестоимость"],
     "profit": ["Прибыль"],

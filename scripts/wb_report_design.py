@@ -318,7 +318,7 @@ def build_summary(ws, title_month, created, data, summary, rows, settlement=None
         ("Чистая прибыль", profit if profit is not None else "—", RUB_SIGNED,
          "после всех расходов и себестоимости" if profit is not None else "не посчитана — см. ниже",
          PRIMARY_SOFT, PRIMARY if good else DANGER),
-        ("Маржа", profit / revenue if profit is not None and revenue else "—", PCT, "чистая прибыль / выручка",
+        ("Рентабельность", profit / revenue if profit is not None and revenue else "—", PCT, "чистая прибыль / выручка",
          PRIMARY_SOFT, TEXT),
         ("К выплате от WB", payout, RUB, "итог финансовых отчётов WB за месяц", ACCENT_SOFT, ACCENT),
     ]
@@ -435,7 +435,7 @@ def build_summary(ws, title_month, created, data, summary, rows, settlement=None
         else:
             a["profit"] += o["profit"]
     top = sorted(by_article.items(), key=lambda kv: (kv[1]["known"], kv[1]["profit"]), reverse=True)
-    for c, text in zip("BCDEFGH", ["Товар", "Артикул", "Продано, шт", "", "Выручка", "Прибыль", "Маржа"]):
+    for c, text in zip("BCDEFGH", ["Товар", "Артикул", "Продано, шт", "", "Выручка", "Прибыль", "Рентабельность"]):
         ws[f"{c}{row + 1}"] = text
         ws[f"{c}{row + 1}"].font = Font(size=9, bold=True, color=MUTED)
         ws[f"{c}{row + 1}"].alignment = Alignment(horizontal="left" if c in "BC" else "right")

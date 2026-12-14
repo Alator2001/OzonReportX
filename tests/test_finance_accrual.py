@@ -1,6 +1,8 @@
 """Regressions for the retirement of finance/transaction/list."""
 from decimal import Decimal
 import unittest
+
+import pandas as pd
 from unittest.mock import Mock, patch
 
 import test_technical_fixes as technical
@@ -60,17 +62,28 @@ class AccrualTests(unittest.TestCase):
         self.assertEqual(result["order"][0]["sale_commission"], Decimal("-169.69"))
         self.assertEqual(result["order"][0]["accruals_for_sale"], Decimal(862))
 
-    def test_revenue_is_sale_amount_not_seller_price(self):
-        # Реальный случай 0144979703-0621-1: seller_price 1809, sale_amount 1202,66, доставка 246,1.
-        row = accrual("order", "622.22", 1809, "-334.34")
+    def test_revenue_is_seller_price_and_discount_is_kept_apart(self):
+        # Реальный случай 0215144842-0030-1 (05.12.2026): seller_price 1224, sale_price 690,48,
+        # sale_amount 697,38 (с софинансированием 6,9), комиссия −85,38, доставка −189,17, итог 422,83.
+        row = accrual("order", "422.83", 1224, "-85.38")
         details = row["posting"]["products"][0]["commission"]
-        details["sale_amount"] = money("1202.66")
+        details["sale_amount"] = money("697.38")
+        details["sale_price"] = money("690.48")
         session = self.session({"accruals": [row], "last_id": ""})
-        result = monthly.get_transactions_by_posting("2026-12-04", "2026-12-04", session)
-        entry = result["order"][0]
-        self.assertEqual(entry["accruals_for_sale"], Decimal("1202.66"))
-        # Логистика в отчёте = итог − выручка − комиссия: только доставка, без скидки по акции.
-        self.assertEqual(entry["amount"] - entry["accruals_for_sale"] - entry["sale_commission"], Decimal("-246.10"))
+        entry = monthly.get_transactions_by_posting("2026-12-05", "2026-12-05", session)["order"][0]
+        self.assertEqual(entry["accruals_for_sale"], Decimal("1224"))   # цена продавца — выручка
+        self.assertEqual(entry["buyer_paid"], Decimal("690.48"))        # для сравнения с WB
+        self.assertEqual(entry["sale_amount"], Decimal("697.38"))
+        # Логистика = итог − sale_amount − комиссия: только доставка, без скидки.
+        self.assertEqual(entry["amount"] - entry["sale_amount"] - entry["sale_commission"], Decimal("-189.17"))
+
+    def test_old_format_prices_are_all_seller_price(self):
+        row = accrual("order", "500", 862, "-169.69")
+        session = self.session({"accruals": [row], "last_id": ""})
+        entry = monthly.get_transactions_by_posting("2026-11-05", "2026-11-05", session)["order"][0]
+        self.assertEqual(entry["accruals_for_sale"], Decimal("862"))
+        self.assertEqual(entry["sale_amount"], Decimal("862"))
+        self.assertEqual(entry["buyer_paid"], Decimal("862"))
 
     def test_missing_commission_in_both_fields_still_fails(self):
         row = accrual("order", "255.46", 862, "-169.69")
@@ -110,6 +123,47 @@ class AccrualTests(unittest.TestCase):
         # Логистика — расход, со знаком минус, как комиссия: 1000 − 200 − 150 = 650 начислено.
         self.assertEqual(row["Логистика (Включает операционные ошибки продавца)"], -150)
         self.assertEqual(row["Прибыль"], 550)
+
+    def test_december_row_keeps_seller_price_buyer_paid_and_discount(self):
+        postings = [{"posting_number": "0215144842-0030-1", "status": "delivered", "__schema": "FBS",
+                     "products": [{"offer_id": "sku", "name": "product", "quantity": 1}]}]
+        finances = {"0215144842-0030-1": [{
+            "amount": Decimal("422.83"), "sale_commission": Decimal("-85.38"), "accruals_for_sale": Decimal("1224"),
+            "sale_amount": Decimal("697.38"), "buyer_paid": Decimal("690.48"), "has_commission_data": True}]}
+        with patch.object(monthly, "get_transactions_by_posting", return_value=finances), \
+                patch.object(monthly, "load_cost_map", return_value={"sku": 300}), \
+                patch.object(monthly, "_safe_save_excel", return_value="unused") as save:
+            monthly.to_excel(postings, "2026-12-01", "2026-12-31", 12, 2026, output_file="unused", session=Mock())
+        df = save.call_args.args[0]
+        row = df.iloc[0]
+        self.assertEqual(row["Цена продажи"], 1224)                 # цена продавца — выручка
+        self.assertEqual(row["Оплачено покупателем"], 690.48)
+        self.assertAlmostEqual(row["Скидка покупателю"], -526.62)
+        self.assertAlmostEqual(row["Логистика (Включает операционные ошибки продавца)"], -189.17)
+        self.assertAlmostEqual(row["Цена продажи"] + row["Скидка покупателю"] + row["Комиссия за продажу Ozon"]
+                               + row["Логистика (Включает операционные ошибки продавца)"], row["Сумма начисления"])
+        # Прежние колонки A–M на своих местах, новые — N и O.
+        self.assertEqual(list(df.columns)[5], "Цена продажи")
+        self.assertEqual(list(df.columns)[13:15], ["Оплачено покупателем", "Скидка покупателю"])
+
+    def test_order_without_accrual_takes_buyer_paid_from_the_order(self):
+        # 0182467322-0192-2: цена продавца 2088, покупатель заплатил 1365,85 (как в кабинете); FBO поля не отдаёт.
+        fbs = {"posting_number": "0182467322-0192-2", "status": "awaiting_deliver", "__schema": "FBS",
+               "products": [{"offer_id": "1214", "name": "доска", "quantity": 1, "price": "2088"}],
+               "financial_data": {"products": [{"quantity": 1, "price": 2088,
+                                                "customer_price": {"amount": "1365.85", "currency": "RUB"}}]}}
+        fbo = {"posting_number": "fbo-1", "status": "delivering", "__schema": "FBO",
+               "products": [{"offer_id": "1214", "name": "доска", "quantity": 2, "price": "2088"}],
+               "financial_data": {"products": [{"quantity": 2, "price": 2088}]}}
+        with patch.object(monthly, "get_transactions_by_posting", return_value={}), \
+                patch.object(monthly, "load_cost_map", return_value={}), \
+                patch.object(monthly, "_safe_save_excel", return_value="unused") as save:
+            monthly.to_excel([fbs, fbo], "2026-12-01", "2026-12-31", 12, 2026, output_file="unused", session=Mock())
+        df = save.call_args.args[0].set_index("Номер заказа")
+        self.assertEqual(df.loc["0182467322-0192-2", "Цена продажи"], 2088)
+        self.assertEqual(df.loc["0182467322-0192-2", "Оплачено покупателем"], 1365.85)
+        self.assertTrue(pd.isna(df.loc["0182467322-0192-2", "Скидка покупателю"]))   # неизвестна до начисления
+        self.assertTrue(pd.isna(df.loc["fbo-1", "Оплачено покупателем"]))           # FBO: нет данных — пусто
 
     def test_charges_outside_postings_are_collected_not_attached(self):
         def non_item(number, amount, type_id):
